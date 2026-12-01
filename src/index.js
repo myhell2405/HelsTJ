@@ -8,14 +8,16 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_IMPORT_JSON_BYTES = 5 * 1024 * 1024;
 const PASSWORD_ITERATIONS = 100000;
 const STATUSES = new Set([
+  'watchlist',
   'applied',
   'in_process',
   'rejected',
-  'to_apply',
-  'verify',
-  'watchlist',
-  'closed',
 ]);
+const LEGACY_STATUS_MAP = {
+  to_apply: 'watchlist',
+  verify: 'in_process',
+  closed: 'watchlist',
+};
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -88,26 +90,6 @@ function constantTimeEqual(left, right) {
   return difference === 0;
 }
 
-async function ensureBootstrapAdmin(db, env) {
-  const username = env.ADMIN_USERNAME?.trim();
-  const password = env.ADMIN_PASSWORD;
-  if (!username || !password) {
-    throw new Error('Atur ADMIN_USERNAME dan ADMIN_PASSWORD sebagai Cloudflare Worker secrets.');
-  }
-  if (!/^[A-Za-z0-9._-]{3,32}$/.test(username) || password.length < 12) {
-    throw new Error('Username admin harus 3–32 karakter dan password minimal 12 karakter.');
-  }
-
-  const existingAdmin = await db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").first();
-  if (existingAdmin) return;
-
-  const salt = randomHex(16);
-  const hash = await passwordHash(password, salt);
-  await db.prepare(
-    'INSERT OR IGNORE INTO users (username, password_hash, salt, role, active) VALUES (?, ?, ?, ?, 1)',
-  ).bind(username, hash, salt, 'admin').run();
-}
-
 async function readJson(request, maxBytes = MAX_BODY_BYTES) {
   const declaredLength = Number(request.headers.get('Content-Length') || 0);
   if (declaredLength > maxBytes) {
@@ -147,7 +129,8 @@ function validateJobs(value) {
       }
       return fieldValue;
     };
-    const status = text('status', 30, true);
+    const rawStatus = text('status', 30, true);
+    const status = LEGACY_STATUS_MAP[rawStatus] || rawStatus;
     if (!STATUSES.has(status)) throw new HttpError(400, 'Status lamaran tidak dikenal.');
     const employerType = text('employerType', 20);
     if (!['', 'government', 'private'].includes(employerType)) {
@@ -205,7 +188,7 @@ async function getSession(request, db) {
   if (!rawToken) return null;
   const tokenHash = await digest(rawToken);
   const row = await db.prepare(
-    `SELECT users.id, users.username, users.role
+    `SELECT users.id, users.username, users.email
      FROM sessions JOIN users ON users.id = sessions.user_id
      WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND users.active = 1`,
   ).bind(tokenHash, Math.floor(Date.now() / 1000)).first();
@@ -216,10 +199,6 @@ async function requireSession(request, env) {
   const session = await getSession(request, env.DB);
   if (!session) throw new HttpError(401, 'Sesi login berakhir. Silakan masuk kembali.');
   return session;
-}
-
-function requireAdmin(session) {
-  if (session.role !== 'admin') throw new HttpError(403, 'Fitur ini khusus admin.');
 }
 
 function getJakartaDates() {
@@ -235,12 +214,18 @@ function getJakartaDates() {
   return { today, yesterday };
 }
 
-async function getDailyNotes(db) {
+async function getDailyNotes(db, userId, month) {
   const { today, yesterday } = getJakartaDates();
-  await db.prepare('DELETE FROM admin_daily_notes WHERE note_date < ?').bind(yesterday).run();
+  const selectedMonth = month || today.slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(selectedMonth)) {
+    throw new HttpError(400, 'Bulan diary tidak valid.');
+  }
+  const [year, monthNumber] = selectedMonth.split('-').map(Number);
+  const monthStart = `${selectedMonth}-01`;
+  const monthEnd = new Date(Date.UTC(year, monthNumber, 1)).toISOString().slice(0, 10);
   const result = await db.prepare(
-    'SELECT note_date, note, updated_at FROM admin_daily_notes WHERE note_date >= ? ORDER BY note_date DESC',
-  ).bind(yesterday).all();
+    'SELECT note_date, note, updated_at FROM user_daily_notes WHERE user_id = ? AND note_date >= ? AND note_date < ? ORDER BY note_date ASC',
+  ).bind(userId, monthStart, monthEnd).all();
   return { todayDate: today, yesterdayDate: yesterday, notes: result.results };
 }
 
@@ -267,11 +252,13 @@ async function handleLogin(request, env) {
     return json({ error: 'Terlalu banyak percobaan. Coba lagi 15 menit kemudian.' }, 429);
   }
   const credentials = await readJson(request);
-  const username = typeof credentials?.username === 'string' ? credentials.username.trim() : '';
+  const username = typeof credentials?.identifier === 'string'
+    ? credentials.identifier.trim()
+    : (typeof credentials?.username === 'string' ? credentials.username.trim() : '');
   const password = typeof credentials?.password === 'string' ? credentials.password : '';
   const user = await env.DB.prepare(
-    'SELECT id, username, password_hash, salt, role FROM users WHERE username = ? COLLATE NOCASE AND active = 1',
-  ).bind(username).first();
+    'SELECT id, username, password_hash, salt FROM users WHERE (username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE) AND active = 1',
+  ).bind(username, username).first();
   const suppliedHash = user ? await passwordHash(password, user.salt) : await passwordHash(password, 'job-tracker-invalid-user');
   if (!user || !constantTimeEqual(suppliedHash, user.password_hash)) {
     await env.DB.prepare(
@@ -292,65 +279,420 @@ async function handleLogin(request, env) {
   });
 }
 
-async function handleUsers(request, env, session, url) {
-  requireAdmin(session);
-  if (request.method === 'GET') {
-    const result = await env.DB.prepare(
-      'SELECT id, username, role, active, created_at FROM users ORDER BY id',
-    ).all();
-    return json({ users: result.results });
+function validateAccountCredentials(body) {
+  const username = typeof body?.username === 'string' ? body.username.trim() : '';
+  const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const password = typeof body?.password === 'string' ? body.password : '';
+  if (!/^[A-Za-z0-9._-]{3,32}$/.test(username)) {
+    throw new HttpError(400, 'Username harus 3–32 karakter: huruf, angka, titik, garis bawah, atau strip.');
   }
-  if (request.method === 'POST') {
-    validateOrigin(request);
-    const body = await readJson(request);
-    const username = typeof body?.username === 'string' ? body.username.trim() : '';
-    const password = typeof body?.password === 'string' ? body.password : '';
-    if (!/^[A-Za-z0-9._-]{3,32}$/.test(username)) {
-      throw new HttpError(400, 'Username harus 3–32 karakter: huruf, angka, titik, garis bawah, atau strip.');
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(400, 'Alamat email tidak valid.');
+  }
+  if (password.length < 6) {
+    throw new HttpError(400, 'Kata sandi terlalu pendek. Minimal 6 karakter.');
+  }
+  if (password.length > 256) {
+    throw new HttpError(400, 'Kata sandi terlalu panjang. Maksimal 256 karakter.');
+  }
+  return { username, email, password };
+}
+
+async function handleRegister(request, env) {
+  validateOrigin(request);
+  const { username, email, password } = validateAccountCredentials(await readJson(request));
+  const salt = randomHex(16);
+  const hash = await passwordHash(password, salt);
+  try {
+    const result = await env.DB.prepare(
+      'INSERT INTO users (username, email, password_hash, salt, role, active) VALUES (?, ?, ?, ?, ?, 1)',
+    ).bind(username, email, hash, salt, 'user').run();
+    if (!result.meta.last_row_id) throw new Error('Database did not return the new account ID.');
+  } catch (error) {
+    if (String(error.message).includes('UNIQUE constraint failed')) {
+      throw new HttpError(409, 'Akun sudah terdaftar. Coba username atau email lain.');
     }
-    if (password.length < 12 || password.length > 256) {
-      throw new HttpError(400, 'Kata sandi harus minimal 12 dan maksimal 256 karakter.');
-    }
-    const salt = randomHex(16);
-    const hash = await passwordHash(password, salt);
-    try {
-      const results = await env.DB.batch([
-        env.DB.prepare(
-        'INSERT INTO users (username, password_hash, salt, role, active) VALUES (?, ?, ?, ?, 1)',
-        ).bind(username, hash, salt, 'user'),
-        env.DB.prepare(
-          "INSERT INTO activity_log (actor_username, action, summary) VALUES (?, 'user_added', ?)",
-        ).bind(session.username, `Membuat akun pengguna ${username}`),
-      ]);
-      const result = results[0];
-      return json({ ok: true, user: { id: result.meta.last_row_id, username, role: 'user', active: 1 } }, 201);
-    } catch (error) {
-      if (String(error.message).includes('UNIQUE constraint failed')) {
-        throw new HttpError(409, 'Username sudah digunakan.');
-      }
-      throw error;
-    }
+    throw error;
+  }
+  return json({ ok: true }, 201);
+}
+
+async function sendPasswordResetEmail(env, email, resetUrl) {
+  if (!env.RESEND_API_KEY || !env.EMAIL_FROM) {
+    throw new HttpError(503, 'Layanan email belum dikonfigurasi. Hubungi pengelola aplikasi.');
+  }
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.RESEND_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from: env.EMAIL_FROM,
+      to: [email],
+      subject: 'Reset kata sandi HelsTJ',
+      text: `Gunakan tautan berikut untuk membuat kata sandi baru. Tautan berlaku selama satu jam:\n\n${resetUrl}\n\nJika Anda tidak meminta reset kata sandi, abaikan email ini.`,
+    }),
+  });
+  if (!response.ok) {
+    console.error('Resend menolak email reset kata sandi:', response.status);
+    throw new HttpError(502, 'Email reset gagal dikirim. Coba lagi nanti.');
+  }
+}
+
+function maskEmail(email) {
+  const [name, domain] = email.split('@');
+  return `${name.slice(0, 1)}***@${domain}`;
+}
+
+function createVerificationCode() {
+  return String(Number.parseInt(randomHex(4), 16) % 1000000).padStart(6, '0');
+}
+
+async function sendAccountUpdateCode(env, email, code, isNewEmail) {
+  if (!env.RESEND_API_KEY || !env.EMAIL_FROM) {
+    throw new HttpError(503, 'Layanan email belum dikonfigurasi. Hubungi pengelola aplikasi.');
+  }
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.RESEND_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from: env.EMAIL_FROM,
+      to: [email],
+      subject: 'Verifikasi perubahan akun HelsTJ',
+      text: `Kode verifikasi untuk ${isNewEmail ? 'alamat email baru' : 'akun HelsTJ'} Anda adalah ${code}. Kode berlaku selama 15 menit. Jika Anda tidak meminta perubahan akun, abaikan email ini.`,
+    }),
+  });
+  if (!response.ok) {
+    console.error('Resend menolak kode verifikasi perubahan akun:', response.status);
+    throw new HttpError(502, 'Email verifikasi gagal dikirim. Coba lagi nanti.');
+  }
+}
+
+async function handleRequestAccountUpdate(request, env, session) {
+  validateOrigin(request);
+  const body = await readJson(request);
+  const username = typeof body?.username === 'string' ? body.username.trim() : '';
+  const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
+  if (!/^[A-Za-z0-9._-]{3,32}$/.test(username)) {
+    throw new HttpError(400, 'Username harus 3–32 karakter: huruf, angka, titik, garis bawah, atau strip.');
+  }
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(400, 'Alamat email tidak valid.');
+  }
+  if (newPassword && newPassword.length < 6) {
+    throw new HttpError(400, 'Kata sandi terlalu pendek. Minimal 6 karakter.');
+  }
+  if (newPassword.length > 256) {
+    throw new HttpError(400, 'Kata sandi terlalu panjang. Maksimal 256 karakter.');
   }
 
-  const match = url.pathname.match(/^\/api\/users\/(\d+)$/);
-  if (request.method === 'DELETE' && match) {
-    validateOrigin(request);
-    const userId = Number(match[1]);
-    if (!Number.isSafeInteger(userId) || userId === session.id) {
-      throw new HttpError(400, 'Admin tidak dapat menghapus akunnya sendiri.');
-    }
-    const target = await env.DB.prepare('SELECT id, username, role FROM users WHERE id = ?').bind(userId).first();
-    if (!target || target.role === 'admin') throw new HttpError(404, 'Pengguna tidak ditemukan.');
-    await env.DB.batch([
-      env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId),
-      env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId),
-      env.DB.prepare(
-        "INSERT INTO activity_log (actor_username, action, summary) VALUES (?, 'user_deleted', ?)",
-      ).bind(session.username, `Menghapus akun pengguna ${target.username}`),
-    ]);
-    return json({ ok: true });
+  const user = await env.DB.prepare(
+    'SELECT username, email FROM users WHERE id = ? AND active = 1',
+  ).bind(session.id).first();
+  if (!user) throw new HttpError(401, 'Sesi login berakhir. Silakan masuk kembali.');
+  const emailChanged = email.toLowerCase() !== (user.email || '').toLowerCase();
+  const passwordChanged = Boolean(newPassword);
+  if (username === user.username && !emailChanged && !passwordChanged) {
+    throw new HttpError(400, 'Tidak ada perubahan akun untuk disimpan.');
   }
-  throw new HttpError(404, 'Endpoint tidak ditemukan.');
+  if (!user.email && !emailChanged && passwordChanged) {
+    throw new HttpError(400, 'Tambahkan email pemulihan terlebih dahulu untuk memverifikasi perubahan akun.');
+  }
+  if (username !== user.username) {
+    const usernameConflict = await env.DB.prepare(
+      'SELECT id FROM users WHERE username = ? COLLATE NOCASE AND id != ?',
+    ).bind(username, session.id).first();
+    if (usernameConflict) throw new HttpError(409, 'Username sudah digunakan.');
+  }
+  if (emailChanged) {
+    const emailConflict = await env.DB.prepare(
+      'SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id != ?',
+    ).bind(email, session.id).first();
+    if (emailConflict) throw new HttpError(409, 'Email sudah digunakan.');
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const recent = await env.DB.prepare(
+    'SELECT created_at FROM account_update_verifications WHERE user_id = ?',
+  ).bind(session.id).first();
+  if (recent && recent.created_at + 60 > now) {
+    throw new HttpError(429, 'Tunggu sebentar sebelum meminta kode verifikasi baru.');
+  }
+
+  const currentCode = createVerificationCode();
+  const currentCodeSalt = randomHex(16);
+  const currentCodeHash = await digest(`${currentCodeSalt}:${currentCode}`);
+  const requiresNewEmailCode = Boolean(user.email && emailChanged);
+  const newEmailCode = requiresNewEmailCode ? createVerificationCode() : null;
+  const newEmailCodeSalt = newEmailCode ? randomHex(16) : null;
+  const newEmailCodeHash = newEmailCode
+    ? await digest(`${newEmailCodeSalt}:${newEmailCode}`)
+    : null;
+  const passwordSalt = passwordChanged ? randomHex(16) : null;
+  const pendingPasswordHash = passwordChanged
+    ? await passwordHash(newPassword, passwordSalt)
+    : null;
+  const verificationEmail = user.email || email;
+
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM account_update_verifications WHERE user_id = ?').bind(session.id),
+    env.DB.prepare(
+      `INSERT INTO account_update_verifications (
+        user_id, current_email_code_hash, current_email_code_salt,
+        new_email_code_hash, new_email_code_salt,
+        pending_username, pending_email, pending_password_hash, pending_password_salt,
+        attempt_count, expires_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    ).bind(
+      session.id,
+      currentCodeHash,
+      currentCodeSalt,
+      newEmailCodeHash,
+      newEmailCodeSalt,
+      username,
+      email,
+      pendingPasswordHash,
+      passwordSalt,
+      now + 900,
+      now,
+    ),
+  ]);
+  try {
+    await sendAccountUpdateCode(env, verificationEmail, currentCode, false);
+    if (newEmailCode) await sendAccountUpdateCode(env, email, newEmailCode, true);
+  } catch (error) {
+    await env.DB.prepare(
+      'DELETE FROM account_update_verifications WHERE user_id = ?',
+    ).bind(session.id).run();
+    throw error;
+  }
+
+  return json({
+    ok: true,
+    verificationEmail: maskEmail(verificationEmail),
+    verificationLabel: user.email ? 'email akun' : 'email baru',
+    newEmailVerificationRequired: requiresNewEmailCode,
+    newEmailVerification: requiresNewEmailCode ? maskEmail(email) : null,
+    passwordChangePending: passwordChanged,
+  });
+}
+
+async function handleResendAccountUpdateCode(request, env, session) {
+  validateOrigin(request);
+  const pending = await env.DB.prepare(
+    `SELECT pending_email, pending_password_hash, created_at
+     FROM account_update_verifications WHERE user_id = ?`,
+  ).bind(session.id).first();
+  if (!pending) throw new HttpError(400, 'Tidak ada perubahan akun yang menunggu verifikasi.');
+  const now = Math.floor(Date.now() / 1000);
+  if (pending.created_at + 60 > now) {
+    throw new HttpError(429, 'Tunggu satu menit sebelum meminta kode verifikasi baru.');
+  }
+  const user = await env.DB.prepare(
+    'SELECT email FROM users WHERE id = ? AND active = 1',
+  ).bind(session.id).first();
+  if (!user) throw new HttpError(401, 'Sesi login berakhir. Silakan masuk kembali.');
+
+  const verificationEmail = user.email || pending.pending_email;
+  const requiresNewEmailCode = Boolean(
+    user.email && pending.pending_email.toLowerCase() !== user.email.toLowerCase(),
+  );
+  const currentCode = createVerificationCode();
+  const currentCodeSalt = randomHex(16);
+  const currentCodeHash = await digest(`${currentCodeSalt}:${currentCode}`);
+  const newEmailCode = requiresNewEmailCode ? createVerificationCode() : null;
+  const newEmailCodeSalt = newEmailCode ? randomHex(16) : null;
+  const newEmailCodeHash = newEmailCode
+    ? await digest(`${newEmailCodeSalt}:${newEmailCode}`)
+    : null;
+  await env.DB.prepare(
+    `UPDATE account_update_verifications
+     SET current_email_code_hash = ?, current_email_code_salt = ?,
+         new_email_code_hash = ?, new_email_code_salt = ?,
+         attempt_count = 0, expires_at = ?, created_at = ?
+     WHERE user_id = ?`,
+  ).bind(
+    currentCodeHash,
+    currentCodeSalt,
+    newEmailCodeHash,
+    newEmailCodeSalt,
+    now + 900,
+    now,
+    session.id,
+  ).run();
+  await sendAccountUpdateCode(env, verificationEmail, currentCode, false);
+  if (newEmailCode) {
+    await sendAccountUpdateCode(env, pending.pending_email, newEmailCode, true);
+  }
+
+  return json({
+    ok: true,
+    verificationEmail: maskEmail(verificationEmail),
+    verificationLabel: user.email ? 'email akun' : 'email baru',
+    newEmailVerificationRequired: requiresNewEmailCode,
+    newEmailVerification: requiresNewEmailCode ? maskEmail(pending.pending_email) : null,
+    passwordChangePending: Boolean(pending.pending_password_hash),
+  });
+}
+
+async function handleVerifyAccountUpdate(request, env, session) {
+  validateOrigin(request);
+  const body = await readJson(request);
+  const currentCode = typeof body?.currentCode === 'string' ? body.currentCode : '';
+  const newEmailCode = typeof body?.newEmailCode === 'string' ? body.newEmailCode : '';
+  const pending = await env.DB.prepare(
+    `SELECT current_email_code_hash, current_email_code_salt,
+            new_email_code_hash, new_email_code_salt,
+            pending_username, pending_email, pending_password_hash, pending_password_salt,
+            attempt_count, expires_at
+     FROM account_update_verifications WHERE user_id = ?`,
+  ).bind(session.id).first();
+  const now = Math.floor(Date.now() / 1000);
+  if (!pending || pending.expires_at <= now) {
+    throw new HttpError(400, 'Kode verifikasi tidak valid atau sudah kedaluwarsa. Minta kode baru.');
+  }
+  if (pending.attempt_count >= 5) {
+    throw new HttpError(429, 'Batas percobaan kode tercapai. Minta kode verifikasi baru.');
+  }
+
+  const currentCodeHash = /^\d{6}$/.test(currentCode)
+    ? await digest(`${pending.current_email_code_salt}:${currentCode}`)
+    : '';
+  const newEmailCodeHash = pending.new_email_code_hash && /^\d{6}$/.test(newEmailCode)
+    ? await digest(`${pending.new_email_code_salt}:${newEmailCode}`)
+    : '';
+  const currentCodeValid = constantTimeEqual(currentCodeHash, pending.current_email_code_hash);
+  const newEmailCodeValid = !pending.new_email_code_hash
+    || constantTimeEqual(newEmailCodeHash, pending.new_email_code_hash);
+  if (!currentCodeValid || !newEmailCodeValid) {
+    const attempts = pending.attempt_count + 1;
+    if (attempts >= 5) {
+      await env.DB.prepare(
+        'UPDATE account_update_verifications SET attempt_count = ? WHERE user_id = ?',
+      ).bind(attempts, session.id).run();
+      throw new HttpError(429, 'Batas percobaan kode tercapai. Minta kode verifikasi baru.');
+    }
+    await env.DB.prepare(
+      'UPDATE account_update_verifications SET attempt_count = ? WHERE user_id = ?',
+    ).bind(attempts, session.id).run();
+    throw new HttpError(400, 'Kode verifikasi salah. Periksa kembali email Anda.');
+  }
+
+  const currentTokenHash = await digest(parseCookie(request));
+  const statements = [
+    env.DB.prepare(
+      `UPDATE users
+       SET username = ?, email = ?,
+           password_hash = COALESCE(?, password_hash),
+           salt = COALESCE(?, salt)
+       WHERE id = ?`,
+    ).bind(
+      pending.pending_username,
+      pending.pending_email,
+      pending.pending_password_hash,
+      pending.pending_password_salt,
+      session.id,
+    ),
+  ];
+  if (pending.pending_password_hash) {
+    statements.push(
+      env.DB.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?')
+        .bind(session.id, currentTokenHash),
+    );
+  }
+  statements.push(
+    env.DB.prepare('DELETE FROM account_update_verifications WHERE user_id = ?')
+      .bind(session.id),
+  );
+  try {
+    await env.DB.batch(statements);
+  } catch (error) {
+    if (String(error.message).includes('UNIQUE constraint failed')) {
+      await env.DB.prepare(
+        'DELETE FROM account_update_verifications WHERE user_id = ?',
+      ).bind(session.id).run();
+      throw new HttpError(409, 'Username atau email sudah digunakan. Periksa kembali perubahan Anda.');
+    }
+    throw error;
+  }
+
+  return json({
+    ok: true,
+    username: pending.pending_username,
+    email: pending.pending_email,
+  });
+}
+
+async function handleForgotPassword(request, env) {
+  validateOrigin(request);
+  if (!env.RESEND_API_KEY || !env.EMAIL_FROM) {
+    throw new HttpError(503, 'Layanan email belum dikonfigurasi. Hubungi pengelola aplikasi.');
+  }
+  const body = await readJson(request);
+  const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(400, 'Alamat email tidak valid.');
+  }
+  const user = await env.DB.prepare(
+    'SELECT id, email FROM users WHERE email = ? COLLATE NOCASE AND active = 1',
+  ).bind(email).first();
+  if (!user) return json({ ok: true });
+
+  const now = Math.floor(Date.now() / 1000);
+  const recent = await env.DB.prepare(
+    'SELECT created_at FROM password_resets WHERE user_id = ? ORDER BY created_at DESC LIMIT 1',
+  ).bind(user.id).first();
+  if (recent && recent.created_at + 60 > now) return json({ ok: true });
+
+  const token = randomHex(32);
+  const tokenHash = await digest(token);
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(user.id),
+    env.DB.prepare(
+      'INSERT INTO password_resets (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)',
+    ).bind(tokenHash, user.id, now + 3600, now),
+  ]);
+  const resetUrl = new URL(`/reset-password?token=${encodeURIComponent(token)}`, request.url).href;
+  try {
+    await sendPasswordResetEmail(env, user.email, resetUrl);
+  } catch (error) {
+    await env.DB.prepare('DELETE FROM password_resets WHERE token_hash = ?').bind(tokenHash).run();
+    throw error;
+  }
+  return json({ ok: true });
+}
+
+async function handleResetPassword(request, env) {
+  validateOrigin(request);
+  const body = await readJson(request);
+  const token = typeof body?.token === 'string' ? body.token : '';
+  const password = typeof body?.password === 'string' ? body.password : '';
+  if (!/^[a-f0-9]{64}$/.test(token)) throw new HttpError(400, 'Tautan reset tidak valid atau sudah kedaluwarsa.');
+  if (password.length < 6) {
+    throw new HttpError(400, 'Kata sandi terlalu pendek. Minimal 6 karakter.');
+  }
+  if (password.length > 256) {
+    throw new HttpError(400, 'Kata sandi terlalu panjang. Maksimal 256 karakter.');
+  }
+  const tokenHash = await digest(token);
+  const reset = await env.DB.prepare(
+    'SELECT user_id FROM password_resets WHERE token_hash = ? AND expires_at > ?',
+  ).bind(tokenHash, Math.floor(Date.now() / 1000)).first();
+  if (!reset) throw new HttpError(400, 'Tautan reset tidak valid atau sudah kedaluwarsa.');
+
+  const salt = randomHex(16);
+  const hash = await passwordHash(password, salt);
+  await env.DB.batch([
+    env.DB.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').bind(hash, salt, reset.user_id),
+    env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(reset.user_id),
+    env.DB.prepare('DELETE FROM password_resets WHERE token_hash = ?').bind(tokenHash),
+  ]);
+  return json({ ok: true });
 }
 
 const FIELD_SYNONYMS = {
@@ -377,14 +719,12 @@ function normalizeHeader(h) {
 
 function normalizeStatus(val) {
   const v = String(val || '').trim().toLowerCase();
-  if (['to_apply', 'akan dilamar', 'belum dilamar', 'rencana', 'to apply'].some((x) => v.includes(x))) return 'to_apply';
+  if (['to_apply', 'akan dilamar', 'belum dilamar', 'rencana', 'to apply', 'pantauan', 'bookmark', 'simpan'].some((x) => v.includes(x))) return 'watchlist';
   if (['in_process', 'sedang diproses', 'in process', 'proses', 'interview', 'tahap seleksi', 'test', 'tes', 'screening'].some((x) => v.includes(x))) return 'in_process';
   if (['rejected', 'ditolak', 'tidak lolos', 'gagal', 'not selected'].some((x) => v.includes(x))) return 'rejected';
-  if (['verify', 'perlu verifikasi', 'verifikasi'].some((x) => v.includes(x))) return 'verify';
-  if (['watchlist', 'pantauan', 'bookmark', 'simpan'].some((x) => v.includes(x))) return 'watchlist';
-  if (['closed', 'tutup', 'batal', 'expired', 'kadaluarsa'].some((x) => v.includes(x))) return 'closed';
+  if (['verify', 'perlu verifikasi', 'verifikasi'].some((x) => v.includes(x))) return 'in_process';
   if (['applied', 'sudah dilamar', 'dilamar', 'sent', 'terkirim'].some((x) => v.includes(x))) return 'applied';
-  return 'to_apply';
+  return 'watchlist';
 }
 
 function normalizeEmployerType(val) {
@@ -611,100 +951,16 @@ async function route(request, env) {
     return json({ authenticated: Boolean(session) });
   }
   if (pathname === '/api/login' && request.method === 'POST') {
-    await ensureBootstrapAdmin(env.DB, env);
     return handleLogin(request, env);
   }
-
-  if (pathname === '/api/jobs' && request.method === 'GET') {
-    const stored = await env.DB.prepare('SELECT jobs_json FROM shared_jobs WHERE id = 1').first();
-    if (!stored) return json({ jobs: [], initialized: false });
-    let jobs;
-    try {
-      jobs = validateJobs(JSON.parse(stored.jobs_json));
-    } catch (error) {
-      console.error('Data bersama di D1 tidak valid:', error);
-      throw new HttpError(500, 'Data tracker tersimpan tetapi tidak dapat dibaca.');
-    }
-    const session = await getSession(request, env.DB);
-    return json({
-      jobs: session?.role === 'admin' ? jobs : jobs.map((job) => ({
-        id: job.id,
-        company: job.company,
-        role: job.role,
-        category: job.category,
-        location: job.location || 'Jabodetabek',
-        sector: job.sector,
-        employerType: job.employerType,
-        deadline: job.deadline,
-        source: job.source,
-        sourceUrl: job.sourceUrl,
-        applicationUrl: job.applicationUrl,
-      })),
-      initialized: true,
-    });
+  if (pathname === '/api/register' && request.method === 'POST') {
+    return handleRegister(request, env);
   }
-
-  if (pathname === '/api/suggestions' && request.method === 'POST') {
-    validateOrigin(request);
-    const ip = request.headers.get('CF-Connecting-IP');
-    if (!ip) throw new HttpError(429, 'Pengiriman belum tersedia. Coba lagi nanti.');
-    const now = Math.floor(Date.now() / 1000);
-    const body = await readJson(request);
-    const text = (field, maxLength, required = false) => {
-      const value = body?.[field] ?? '';
-      if (typeof value !== 'string' || value.length > maxLength || (required && !value.trim())) {
-        throw new HttpError(400, `Nilai ${field} tidak valid.`);
-      }
-      return value.trim();
-    };
-    const suggestion = {
-      company: text('company', 200, true),
-      role: text('role', 300, true),
-      category: text('category', 100) || 'Lainnya',
-      location: text('location', 150) || 'Jabodetabek',
-      deadline: text('deadline', 200),
-      source: text('source', 1000),
-      sourceUrl: text('sourceUrl', 2000),
-      applicationUrl: text('applicationUrl', 2000),
-      note: text('note', 5000),
-    };
-    const submitterName = text('submitterName', 100, true);
-    const relationship = text('relationship', 150, true);
-    for (const field of ['sourceUrl', 'applicationUrl']) {
-      if (suggestion[field]) {
-        let parsed;
-        try {
-          parsed = new URL(suggestion[field]);
-        } catch {
-          throw new HttpError(400, `Nilai ${field} harus berupa URL yang valid.`);
-        }
-        if (!['http:', 'https:'].includes(parsed.protocol)) {
-          throw new HttpError(400, `Nilai ${field} harus menggunakan HTTP atau HTTPS.`);
-        }
-      }
-    }
-    const rateKey = await digest(ip);
-    await env.DB.prepare(
-      'DELETE FROM suggestion_rate_limits WHERE window_started_at + 900 <= ?',
-    ).bind(now).run();
-    const rate = await env.DB.prepare(
-      `INSERT INTO suggestion_rate_limits (ip_hash, window_started_at, submission_count)
-       VALUES (?, ?, 1) ON CONFLICT(ip_hash) DO UPDATE SET
-       submission_count = CASE WHEN suggestion_rate_limits.window_started_at + 900 <= ?
-         THEN 1 ELSE suggestion_rate_limits.submission_count + 1 END,
-       window_started_at = CASE WHEN suggestion_rate_limits.window_started_at + 900 <= ?
-         THEN excluded.window_started_at ELSE suggestion_rate_limits.window_started_at END
-       RETURNING submission_count`,
-    ).bind(rateKey, now, now, now).first();
-    if (rate.submission_count > 5) {
-      throw new HttpError(429, 'Terlalu banyak kiriman. Coba lagi dalam 15 menit.');
-    }
-    await env.DB.prepare(
-      'INSERT INTO public_suggestions (job_json, submitter_name, relationship) VALUES (?, ?, ?)',
-    )
-      .bind(JSON.stringify(suggestion), submitterName, relationship)
-      .run();
-    return json({ ok: true }, 201);
+  if (pathname === '/api/forgot-password' && request.method === 'POST') {
+    return handleForgotPassword(request, env);
+  }
+  if (pathname === '/api/reset-password' && request.method === 'POST') {
+    return handleResetPassword(request, env);
   }
 
   if (request.method === 'GET' && pathname === '/helmy_job_tracker.html') {
@@ -713,8 +969,6 @@ async function route(request, env) {
   if (request.method === 'GET' && !pathname.startsWith('/api/')) {
     return env.ASSETS.fetch(request);
   }
-
-  await ensureBootstrapAdmin(env.DB, env);
 
   const session = await getSession(request, env.DB);
   if (!session) {
@@ -730,22 +984,42 @@ async function route(request, env) {
   if (pathname === '/api/config' && request.method === 'GET') {
     return json({
       googleClientId: env.GOOGLE_CLIENT_ID || '',
-      currentUser: { id: session.id, username: session.username, role: session.role },
+      currentUser: { id: session.id, username: session.username, email: session.email },
     });
   }
-  if (pathname === '/api/users' || pathname.startsWith('/api/users/')) {
-    return handleUsers(request, env, session, url);
+  if (pathname === '/api/account/verification' && request.method === 'POST') {
+    return handleRequestAccountUpdate(request, env, session);
+  }
+  if (pathname === '/api/account/verification/resend' && request.method === 'POST') {
+    return handleResendAccountUpdateCode(request, env, session);
+  }
+  if (pathname === '/api/account/verify' && request.method === 'POST') {
+    return handleVerifyAccountUpdate(request, env, session);
+  }
+  if (pathname === '/api/jobs' && request.method === 'GET') {
+    await env.DB.prepare(
+      'INSERT OR IGNORE INTO user_jobs (user_id, jobs_json) VALUES (?, ?)',
+    ).bind(session.id, '[]').run();
+    const stored = await env.DB.prepare(
+      'SELECT jobs_json FROM user_jobs WHERE user_id = ?',
+    ).bind(session.id).first();
+    let jobs;
+    try {
+      jobs = validateJobs(JSON.parse(stored.jobs_json));
+    } catch (error) {
+      console.error('Data tracker akun tidak valid:', error);
+      throw new HttpError(500, 'Data tracker tersimpan tetapi tidak dapat dibaca.');
+    }
+    return json({ jobs, initialized: true });
   }
   if (pathname === '/api/todos' && request.method === 'GET') {
-    requireAdmin(session);
     const result = await env.DB.prepare(
-      'SELECT id, parent_id, title, completed, created_at FROM admin_todos ORDER BY id',
-    ).all();
+      'SELECT id, parent_id, title, completed, created_at FROM user_todos WHERE user_id = ? ORDER BY id',
+    ).bind(session.id).all();
     return json({ todos: result.results });
   }
   if (pathname === '/api/todos' && request.method === 'POST') {
     validateOrigin(request);
-    requireAdmin(session);
     const body = await readJson(request);
     const title = typeof body?.title === 'string' ? body.title.trim() : '';
     if (!title || title.length > 300) {
@@ -758,14 +1032,19 @@ async function route(request, env) {
       if (!Number.isSafeInteger(parentId) || parentId < 1) {
         throw new HttpError(400, 'Induk tugas tidak valid.');
       }
-      const parent = await env.DB.prepare('SELECT id FROM admin_todos WHERE id = ?')
-        .bind(parentId)
+      const parent = await env.DB.prepare(
+        'SELECT id, parent_id, completed FROM user_todos WHERE id = ? AND user_id = ?',
+      )
+        .bind(parentId, session.id)
         .first();
       if (!parent) throw new HttpError(404, 'Induk tugas tidak ditemukan.');
+      if (parent.parent_id !== null || parent.completed) {
+        throw new HttpError(400, 'Subtugas hanya bisa ditambahkan ke tugas utama yang belum selesai.');
+      }
     }
     const result = await env.DB.prepare(
-      'INSERT INTO admin_todos (parent_id, title) VALUES (?, ?)',
-    ).bind(parentId, title).run();
+      'INSERT INTO user_todos (user_id, parent_id, title) VALUES (?, ?, ?)',
+    ).bind(session.id, parentId, title).run();
     return json({
       ok: true,
       todo: { id: result.meta.last_row_id, parent_id: parentId, title, completed: 0 },
@@ -774,7 +1053,6 @@ async function route(request, env) {
   const todoMatch = pathname.match(/^\/api\/todos\/(\d+)$/);
   if (todoMatch && request.method === 'PATCH') {
     validateOrigin(request);
-    requireAdmin(session);
     const todoId = Number(todoMatch[1]);
     if (!Number.isSafeInteger(todoId) || todoId < 1) {
       throw new HttpError(400, 'ID tugas tidak valid.');
@@ -797,191 +1075,62 @@ async function route(request, env) {
       values.push(body.title.trim());
     }
     if (!updates.length) throw new HttpError(400, 'Tidak ada perubahan tugas.');
-    values.push(todoId);
+    values.push(todoId, session.id);
     const result = await env.DB.prepare(
-      `UPDATE admin_todos SET ${updates.join(', ')} WHERE id = ?`,
+      `UPDATE user_todos SET ${updates.join(', ')} WHERE id = ? AND user_id = ?`,
     ).bind(...values).run();
     if (!result.meta.changes) throw new HttpError(404, 'Tugas tidak ditemukan.');
     return json({ ok: true });
   }
   if (todoMatch && request.method === 'DELETE') {
     validateOrigin(request);
-    requireAdmin(session);
     const todoId = Number(todoMatch[1]);
     if (!Number.isSafeInteger(todoId) || todoId < 1) {
       throw new HttpError(400, 'ID tugas tidak valid.');
     }
     const result = await env.DB.prepare(
       `WITH RECURSIVE descendants(id) AS (
-         SELECT id FROM admin_todos WHERE id = ?
+         SELECT id FROM user_todos WHERE id = ? AND user_id = ?
          UNION ALL
-         SELECT todos.id FROM admin_todos todos
+         SELECT todos.id FROM user_todos todos
          JOIN descendants ON todos.parent_id = descendants.id
+         WHERE todos.user_id = ?
        )
-       DELETE FROM admin_todos WHERE id IN (SELECT id FROM descendants)`,
-    ).bind(todoId).run();
+       DELETE FROM user_todos WHERE user_id = ? AND id IN (SELECT id FROM descendants)`,
+    ).bind(todoId, session.id, session.id, session.id).run();
     if (!result.meta.changes) throw new HttpError(404, 'Tugas tidak ditemukan.');
     return json({ ok: true });
   }
   if (pathname === '/api/daily-notes' && request.method === 'GET') {
-    requireAdmin(session);
-    return json(await getDailyNotes(env.DB));
+    return json(await getDailyNotes(env.DB, session.id, url.searchParams.get('month')));
   }
   if (pathname === '/api/daily-notes' && request.method === 'PUT') {
     validateOrigin(request);
-    requireAdmin(session);
     const body = await readJson(request);
     if (typeof body?.note !== 'string' || body.note.length > 10000) {
       throw new HttpError(400, 'Catatan wajib berupa teks maksimal 10.000 karakter.');
     }
     const { today } = getJakartaDates();
     await env.DB.prepare(
-      `INSERT INTO admin_daily_notes (note_date, note, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
-       ON CONFLICT(note_date) DO UPDATE SET note = excluded.note, updated_at = CURRENT_TIMESTAMP`,
-    ).bind(today, body.note.trim()).run();
-    return json({ ok: true, ...(await getDailyNotes(env.DB)) });
-  }
-  if (pathname === '/api/suggestions' && request.method === 'GET') {
-    requireAdmin(session);
-    const result = await env.DB.prepare(
-      "SELECT id, job_json, submitter_name, relationship, submitted_at FROM public_suggestions WHERE status = 'pending' ORDER BY submitted_at DESC, id DESC LIMIT 100",
-    ).all();
-    return json({ suggestions: result.results.map((item) => ({
-      id: item.id,
-      job_json: item.job_json,
-      submitter_name: item.submitter_name,
-      relationship: item.relationship,
-      submitted_at: item.submitted_at,
-    })) });
-  }
-  const suggestionMatch = pathname.match(/^\/api\/suggestions\/(\d+)$/);
-  if (request.method === 'PATCH' && suggestionMatch) {
-    validateOrigin(request);
-    requireAdmin(session);
-    const suggestionId = Number(suggestionMatch[1]);
-    if (!Number.isSafeInteger(suggestionId) || suggestionId < 1) {
-      throw new HttpError(400, 'ID saran tidak valid.');
-    }
-    const body = await readJson(request);
-    if (!['approve', 'reject'].includes(body?.decision)) {
-      throw new HttpError(400, 'Keputusan tidak valid.');
-    }
-    const suggestion = await env.DB.prepare(
-      "SELECT job_json, submitter_name FROM public_suggestions WHERE id = ? AND status = 'pending'",
-    ).bind(suggestionId).first();
-    if (!suggestion) throw new HttpError(404, 'Saran tidak ditemukan atau sudah ditinjau.');
-    const now = new Date().toISOString();
-    const statements = [];
-    if (body.decision === 'approve') {
-      const stored = await env.DB.prepare('SELECT jobs_json FROM shared_jobs WHERE id = 1').first();
-      let jobs = [];
-      if (stored) {
-        try {
-          jobs = validateJobs(JSON.parse(stored.jobs_json));
-        } catch (error) {
-          console.error('Data bersama di D1 tidak valid:', error);
-          throw new HttpError(500, 'Data tracker tersimpan tetapi tidak dapat diperbarui.');
-        }
-      }
-      let submitted;
-      try {
-        submitted = JSON.parse(suggestion.job_json);
-      } catch {
-        console.error('Saran lowongan tersimpan dalam format tidak valid:', suggestionId);
-        throw new HttpError(500, 'Saran lowongan tidak dapat dibaca.');
-      }
-      const nextJob = {
-        id: Math.max(0, ...jobs.map((job) => job.id)) + 1,
-        company: submitted.company,
-        role: submitted.role,
-        category: submitted.category || 'Lainnya',
-        location: submitted.location || 'Jabodetabek',
-        sector: '',
-        employerType: '',
-        status: 'to_apply',
-        deadline: submitted.deadline || '',
-        source: submitted.source || '',
-        sourceUrl: submitted.sourceUrl || '',
-        applicationUrl: submitted.applicationUrl || '',
-        note: submitted.note || '',
-        createdAt: now,
-        createdBy: suggestion.submitter_name || 'Komunitas',
-        appliedDate: '',
-        updated: now.slice(0, 10),
-      };
-      assertNoDuplicateJob(nextJob, jobs);
-      const nextJobs = validateJobs([...jobs, nextJob]);
-      statements.push(env.DB.prepare(
-        `INSERT INTO shared_jobs (id, jobs_json, updated_at) VALUES (1, ?, CURRENT_TIMESTAMP)
-         ON CONFLICT(id) DO UPDATE SET jobs_json = excluded.jobs_json, updated_at = CURRENT_TIMESTAMP`,
-      ).bind(JSON.stringify(nextJobs)));
-      statements.push(env.DB.prepare(
-        "INSERT INTO activity_log (actor_username, action, summary) VALUES (?, 'job_added', ?)",
-      ).bind(session.username, `Menerbitkan saran dari ${suggestion.submitter_name}: ${nextJob.company} — ${nextJob.role}`));
-    }
-    statements.push(env.DB.prepare(
-      'INSERT INTO suggestion_review_log (actor_username, summary) VALUES (?, ?)',
-    ).bind(
-      session.username,
-      body.decision === 'approve'
-        ? `Menyetujui lowongan dari ${suggestion.submitter_name}`
-        : `Menolak saran lowongan dari ${suggestion.submitter_name}`,
-    ));
-    statements.push(env.DB.prepare(
-      'UPDATE public_suggestions SET status = ? WHERE id = ? AND status = ?',
-    ).bind(body.decision === 'approve' ? 'approved' : 'rejected', suggestionId, 'pending'));
-    await env.DB.batch(statements);
-    return json({ ok: true });
-  }
-  if (pathname === '/api/activity' && request.method === 'GET') {
-    requireAdmin(session);
-    const result = await env.DB.prepare(
-      `SELECT id, actor_username, action, summary, created_at FROM (
-         SELECT id, actor_username, action, summary, created_at FROM activity_log
-         UNION ALL
-         SELECT -id AS id, actor_username, 'suggestion_review' AS action, summary, created_at FROM suggestion_review_log
-       ) ORDER BY created_at DESC, id DESC LIMIT 50`,
-    ).all();
-    return json({ activities: result.results });
-  }
-  if (pathname === '/api/activity' && request.method === 'DELETE') {
-    validateOrigin(request);
-    requireAdmin(session);
-    await env.DB.batch([
-      env.DB.prepare('DELETE FROM activity_log'),
-      env.DB.prepare('DELETE FROM suggestion_review_log'),
-    ]);
-    return json({ ok: true });
-  }
-  const activityMatch = pathname.match(/^\/api\/activity\/(-?\d+)$/);
-  if (request.method === 'DELETE' && activityMatch) {
-    validateOrigin(request);
-    requireAdmin(session);
-    const activityId = Number(activityMatch[1]);
-    if (!Number.isSafeInteger(activityId) || activityId === 0) {
-      throw new HttpError(400, 'ID aktivitas tidak valid.');
-    }
-    const table = activityId < 0 ? 'suggestion_review_log' : 'activity_log';
-    const result = await env.DB.prepare(`DELETE FROM ${table} WHERE id = ?`)
-      .bind(Math.abs(activityId))
-      .run();
-    if (!result.meta.changes) {
-      throw new HttpError(404, 'Aktivitas tidak ditemukan.');
-    }
-    return json({ ok: true });
+      `INSERT INTO user_daily_notes (user_id, note_date, note, updated_at)
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(user_id, note_date) DO UPDATE SET note = excluded.note, updated_at = CURRENT_TIMESTAMP`,
+    ).bind(session.id, today, body.note.trim()).run();
+    return json({ ok: true, ...(await getDailyNotes(env.DB, session.id)) });
   }
   if (pathname === '/api/jobs' && request.method === 'PUT') {
     validateOrigin(request);
-    requireAdmin(session);
     const body = await readJson(request);
     const submittedJobs = validateJobs(body?.jobs);
-    const stored = await env.DB.prepare('SELECT jobs_json FROM shared_jobs WHERE id = 1').first();
+    const stored = await env.DB.prepare(
+      'SELECT jobs_json FROM user_jobs WHERE user_id = ?',
+    ).bind(session.id).first();
     let previousJobs = [];
     if (stored) {
       try {
         previousJobs = validateJobs(JSON.parse(stored.jobs_json));
       } catch (error) {
-        console.error('Data bersama di D1 tidak valid:', error);
+        console.error('Data tracker akun di D1 tidak valid:', error);
         throw new HttpError(500, 'Data tracker tersimpan tetapi tidak dapat diperbarui.');
       }
     }
@@ -1009,7 +1158,6 @@ async function route(request, env) {
       }
     }
     const finalSubmittedJobs = deduplicatedSubmitted;
-    const submittedIds = new Set(finalSubmittedJobs.map((job) => job.id));
     for (const job of finalSubmittedJobs) {
       const previous = previousById.get(job.id);
       if (!previous || jobIdentity(previous) !== jobIdentity(job)) {
@@ -1023,49 +1171,18 @@ async function route(request, env) {
         createdBy: previous ? previous.createdBy : session.username,
       };
     });
-    const activities = [];
-    for (const job of finalSubmittedJobs) {
-      const previous = previousById.get(job.id);
-      if (!previous) {
-        activities.push({
-          action: 'job_added',
-          summary: `Menambahkan lamaran ${job.company} — ${job.role}`,
-        });
-      } else if (Object.keys(previous).some((key) => key !== 'createdBy' && job[key] !== previous[key])) {
-        activities.push({
-          action: 'job_edited',
-          summary: `Mengubah lamaran ${job.company} — ${job.role}`,
-        });
-      }
-    }
-    for (const job of previousJobs) {
-      if (!submittedIds.has(job.id)) {
-        activities.push({
-          action: 'job_deleted',
-          summary: `Menghapus lamaran ${job.company} — ${job.role}`,
-        });
-      }
-    }
-    const statements = [env.DB.prepare(
-      `INSERT INTO shared_jobs (id, jobs_json, updated_at) VALUES (1, ?, CURRENT_TIMESTAMP)
-       ON CONFLICT(id) DO UPDATE SET jobs_json = excluded.jobs_json, updated_at = CURRENT_TIMESTAMP`,
-    ).bind(JSON.stringify(jobs))];
-    for (const activity of activities.slice(-50)) {
-      statements.push(env.DB.prepare(
-        'INSERT INTO activity_log (actor_username, action, summary) VALUES (?, ?, ?)',
-      ).bind(session.username, activity.action, activity.summary));
-    }
-    await env.DB.batch(statements);
+    await env.DB.prepare(
+      `INSERT INTO user_jobs (user_id, jobs_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(user_id) DO UPDATE SET jobs_json = excluded.jobs_json, updated_at = CURRENT_TIMESTAMP`,
+    ).bind(session.id, JSON.stringify(jobs)).run();
     return json({ ok: true, count: jobs.length });
   }
   if (pathname === '/api/export/xlsx' && request.method === 'POST') {
     validateOrigin(request);
-    requireAdmin(session);
     return exportXlsx(request);
   }
   if (pathname === '/api/import/parse' && request.method === 'POST') {
     validateOrigin(request);
-    requireAdmin(session);
     const contentType = request.headers.get('Content-Type') || '';
     let result;
     if (contentType.includes('application/json')) {

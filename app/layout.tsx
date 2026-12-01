@@ -3,8 +3,7 @@ import "./style.css";
 
 export const metadata: Metadata = {
   title: "HelsTJ — Job Tracker",
-  description:
-    "Lowongan kerja Jabodetabek pilihan Helmy Akrim, lulusan baru Sistem Informasi.",
+  description: "Dashboard job tracker pribadi dengan login dan pendaftaran multi-akun.",
 };
 
 export default function RootLayout({

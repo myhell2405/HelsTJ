@@ -1,30 +1,30 @@
 "use client";
 
 import {
-  ArrowDownRight,
   ArrowLeft,
-  ArrowUpRight,
   BriefcaseBusiness,
   Building2,
   Check,
+  ChevronLeft,
   ChevronRight,
-  Clock3,
+  CircleUserRound,
   Download,
+  Eye,
   FilePlus2,
   Filter,
   LogIn,
   LogOut,
   ListTodo,
-  MapPin,
+  Pencil,
   Search,
-  Send,
-  ShieldCheck,
   Trash2,
   Upload,
-  Users,
   X,
 } from "lucide-react";
+import { Document, HeadingLevel, Packer, Paragraph } from "docx";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import AuthForm from "./auth-form";
+import PasswordInput from "./password-input";
 
 type Job = {
   id: number;
@@ -46,22 +46,19 @@ type Job = {
   updated: string;
 };
 
-type Account = { id: number; username: string; role: string; active: number; created_at: string };
-type Activity = { id: number; actor_username: string; action: string; summary: string; created_at: string };
 type Todo = { id: number; parent_id: number | null; title: string; completed: number };
 type DailyNote = { note_date: string; note: string; updated_at: string };
 type DailyNotesResponse = { todayDate: string; yesterdayDate: string; notes: DailyNote[] };
-type Suggestion = {
-  id: number;
-  job_json: string;
-  submitter_name: string;
-  relationship: string;
-  submitted_at: string;
+type Session = { username: string; email: string | null } | null;
+type PendingAccountUpdate = {
+  verificationEmail: string;
+  verificationLabel: string;
+  newEmailVerificationRequired: boolean;
+  newEmailVerification: string | null;
+  passwordChangePending: boolean;
 };
-type Session = { username: string; role: string } | null;
-type Page = "dashboard" | "companies" | "jobs" | "users" | "activity" | "todos";
+type Page = "dashboard" | "jobs" | "todos";
 
-type Submitter = { name: string; relationship: string };
 type ImportedJobDraft = Partial<Job> & {
   hasExplicitStatus?: boolean;
   hasExplicitCategory?: boolean;
@@ -76,7 +73,7 @@ const EMPTY_JOB: Omit<Job, "id"> = {
   location: "Jabodetabek",
   sector: "",
   employerType: "",
-  status: "to_apply",
+  status: "watchlist",
   deadline: "",
   source: "",
   sourceUrl: "",
@@ -92,15 +89,29 @@ function normalizeJobName(value: string): string {
   return value.normalize("NFKC").trim().replace(/\s+/g, " ").toLocaleLowerCase("id");
 }
 
+function getDiaryMonthRange(month: string): { start: string; end: string } {
+  const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(month);
+  if (!match) return { start: "", end: "" };
+  const year = Number(match[1]);
+  const monthNumber = Number(match[2]);
+  return {
+    start: `${month}-01`,
+    end: new Date(Date.UTC(year, monthNumber, 0)).toISOString().slice(0, 10),
+  };
+}
+
 const STATUS_LABELS: Record<string, string> = {
-  to_apply: "Belum dilamar",
-  applied: "Sudah dilamar",
-  in_process: "Sedang diproses",
-  rejected: "Tidak lolos",
-  verify: "Perlu verifikasi",
   watchlist: "Pantauan",
-  closed: "Ditutup",
+  applied: "Sudah dilamar",
+  in_process: "Diproses",
+  rejected: "Ditolak",
 };
+
+function normalizeJobStatus(status: string | undefined): string {
+  if (status === "applied" || status === "in_process" || status === "rejected") return status;
+  if (status === "verify") return "in_process";
+  return "watchlist";
+}
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
@@ -138,30 +149,26 @@ function safeExternalUrl(value: string): string {
 function Topbar({
   session,
   page,
-  pendingCount,
   onNavigate,
   onLogout,
+  onProfile,
 }: {
   session: Session;
   page: Page;
-  pendingCount: number;
   onNavigate: (page: Page) => void;
   onLogout: () => void;
+  onProfile: () => void;
 }) {
-  const adminLinks: { page: Page; label: string; icon: React.ReactNode }[] = [
+  const navLinks: { page: Page; label: string; icon: React.ReactNode }[] = [
     { page: "dashboard", label: "Dashboard", icon: <BriefcaseBusiness size={15} /> },
-    { page: "companies", label: "Perusahaan", icon: <Building2 size={15} /> },
     { page: "jobs", label: "Lowongan", icon: <FilePlus2 size={15} /> },
-    { page: "users", label: "Pengguna", icon: <Users size={15} /> },
-    { page: "activity", label: "Aktivitas", icon: <Clock3 size={15} /> },
     { page: "todos", label: "To Do", icon: <ListTodo size={15} /> },
   ];
   return (
-    <header className={`topbar ${session?.role === "admin" ? "topbar-admin" : ""}`}>
+    <header className="topbar topbar-admin">
       <Logo />
-      {session?.role === "admin" && (
-        <nav className="admin-navbar" aria-label="Navigasi admin">
-          {adminLinks.map((item) => (
+      <nav className="admin-navbar" aria-label="Navigasi dashboard">
+          {navLinks.map((item) => (
             <button
               key={item.page}
               className={`admin-nav-link ${page === item.page ? "active" : ""}`}
@@ -169,58 +176,23 @@ function Topbar({
               onClick={() => onNavigate(item.page)}
             >
               {item.icon}{item.label}
-              {item.page === "activity" && pendingCount > 0 && <span className="nav-count">{pendingCount}</span>}
             </button>
           ))}
-        </nav>
-      )}
+      </nav>
       <div className="top-actions">
-        {session ? (
+        {session && (
           <>
-            <span className="top-user">{session.username} · {session.role === "admin" ? "Admin" : "Pengguna"}</span>
-            <button className="icon-button" onClick={onLogout} aria-label="Keluar" title="Keluar">
+            <button className="top-user-name" onClick={onProfile} title="Edit profil">{session.username}</button>
+            <button className="top-profile-icon" onClick={onProfile} aria-label="Edit profil" title="Edit profil">
+              <CircleUserRound size={18} />
+            </button>
+            <button className="top-logout-button" onClick={onLogout} aria-label="Keluar" title="Keluar">
               <LogOut size={17} />
             </button>
           </>
-        ) : (
-          <a className="icon-button" href="/login/" aria-label="Login admin" title="Login">
-            <LogIn size={17} />
-          </a>
         )}
       </div>
     </header>
-  );
-}
-
-function JobCard({ job }: { job: Job }) {
-  const category = job.category.trim();
-  const jobUrl = safeExternalUrl(job.applicationUrl) || safeExternalUrl(job.sourceUrl);
-
-  return (
-    <article className="job-card">
-      <div className="job-card-top">
-        <div className="company-mark" aria-hidden="true">
-          {job.company.trim().slice(0, 2).toUpperCase()}
-        </div>
-        <div className="job-meta">
-          <div className="job-company">{job.company}</div>
-          <strong className="job-title">{job.role}</strong>
-        </div>
-        {category && category.toLocaleLowerCase("id") !== "lainnya" && (
-          <span className="job-category">{category}</span>
-        )}
-      </div>
-      <div className="job-info">
-        <span><MapPin size={14} />{job.location || "Jabodetabek"}</span>
-        {job.deadline && <span><Clock3 size={14} />{job.deadline}</span>}
-        {job.source && <span><BriefcaseBusiness size={14} />{job.source}</span>}
-      </div>
-      {jobUrl && (
-        <a className="job-url" href={jobUrl} target="_blank" rel="noopener noreferrer" title={jobUrl}>
-          <span>{jobUrl}</span><ArrowUpRight size={14} />
-        </a>
-      )}
-    </article>
   );
 }
 
@@ -278,12 +250,6 @@ function JobFields({
         <label className="form-field span-two">Link sumber
           <input className="control" type="url" maxLength={2000} placeholder="https://" value={values.sourceUrl} onChange={(e) => change("sourceUrl", e.target.value)} />
         </label>
-        <label className="form-field span-two">Link lamaran
-          <input className="control" type="url" maxLength={2000} placeholder="https://" value={values.applicationUrl} onChange={(e) => change("applicationUrl", e.target.value)} />
-        </label>
-        <label className="form-field span-two">Catatan
-          <textarea className="control" maxLength={5000} value={values.note} onChange={(e) => change("note", e.target.value)} />
-        </label>
       </div>
       {error && <p className="notice" role="alert">{error}</p>}
       <div className="dialog-actions">
@@ -321,139 +287,14 @@ function Modal({
   );
 }
 
-function SuggestionFlow({
-  onSubmit,
-}: {
-  onSubmit: (job: Omit<Job, "id">, submitter: Submitter) => Promise<void>;
-}) {
-  const [step, setStep] = useState<"identity" | "job">("identity");
-  const [submitter, setSubmitter] = useState<Submitter>({ name: "", relationship: "" });
-  function continueToJob(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    setSubmitter({
-      name: String(form.get("submitterName")).trim(),
-      relationship: String(form.get("relationship")).trim(),
-    });
-    setStep("job");
-  }
-
-  return step === "identity" ? (
-    <form onSubmit={continueToJob}>
-      <div className="form-grid">
-        <label className="form-field span-two">Nama kamu
-          <input className="control" name="submitterName" required maxLength={100} autoComplete="name" />
-        </label>
-        <label className="form-field span-two">Hubungan kamu dengan Helmy
-          <input className="control" name="relationship" required maxLength={150} placeholder="Contoh: teman kuliah, rekan kerja, atau kenalan" />
-        </label>
-      </div>
-      <p className="privacy-note">Nama dan hubunganmu hanya terlihat oleh Helmy untuk meninjau kiriman.</p>
-      <div className="dialog-actions">
-        <button className="button button-primary">Lanjut ke detail lowongan <ChevronRight size={15} /></button>
-      </div>
-    </form>
-  ) : (
-    <>
-      <div className="submitter-summary">
-        <span>Dikirim oleh <strong>{submitter.name}</strong> · {submitter.relationship}</span>
-        <button className="button button-quiet" type="button" onClick={() => setStep("identity")}>Ubah</button>
-      </div>
-      <JobFields
-        initial={EMPTY_JOB}
-        submitLabel="Kirim untuk konfirmasi"
-        onSubmit={(job) => onSubmit(job, submitter)}
-      />
-    </>
-  );
-}
-
-function PublicLanding({
-  jobs,
-  onSuggest,
-}: {
+function Stats({ jobs, companies }: {
   jobs: Job[];
-  onSuggest: () => void;
-}) {
-  const [query, setQuery] = useState("");
-  const [category, setCategory] = useState("Semua bidang");
-  const categories = useMemo(
-    () => [...new Set(jobs.map((job) => job.category).filter(Boolean))].sort(),
-    [jobs],
-  );
-  const filtered = jobs.filter((job) => {
-    const text = `${job.company} ${job.role} ${job.category} ${job.location}`.toLowerCase();
-    return text.includes(query.toLowerCase()) && (category === "Semua bidang" || job.category === category);
-  });
-
-  return (
-    <>
-      <main className="content">
-        <section className="hero">
-          <div>
-            <span className="eyebrow">PERSONAL JOB TRACKER · JABODETABEK</span>
-            <h1>Langkah kecil menuju <span>karier berikutnya.</span></h1>
-            <p className="hero-copy">
-              Halo, saya <strong>Helmy Akrim</strong>, lulusan baru Sistem Informasi.
-              Di sini saya mengumpulkan dan melacak lowongan kerja dari berbagai
-              perusahaan di wilayah Jabodetabek—semoga bermanfaat untuk kamu juga.
-            </p>
-            <div className="hero-actions">
-              <a className="button button-primary" href="#lowongan">Jelajahi lowongan <ArrowDownRight size={16} /></a>
-              <button className="button button-secondary" onClick={onSuggest}><Send size={15} /> Kirim info lowongan</button>
-            </div>
-            <div className="hero-note">Diperbarui berkala · Dikurasi langsung oleh Helmy</div>
-          </div>
-          <aside className="profile-card">
-            <div className="profile-orbit"><BriefcaseBusiness size={22} /></div>
-            <div className="profile-initials">HA</div>
-            <h2>Helmy Akrim</h2>
-            <div className="profile-role">Fresh Graduate · Sistem Informasi</div>
-            <div className="profile-tags"><span className="tag">Pencari kerja</span><span className="tag">Jabodetabek</span><span className="tag">Berbagi peluang</span></div>
-            <div className="profile-divider" />
-            <div className="profile-info"><span>Fokus pencarian</span><strong>Teknologi & bisnis</strong></div>
-          </aside>
-        </section>
-
-        <section className="section" id="lowongan">
-          <div className="section-heading">
-            <div><span className="eyebrow">DAFTAR LOWONGAN</span><h2>Peluang yang sedang saya lacak</h2>
-              <p>Temukan posisi menarik dari berbagai perusahaan di Jabodetabek.</p></div>
-            <span className="job-count">{filtered.length} lowongan tersedia</span>
-          </div>
-          <div className="filters">
-            <label className="searchbox"><Search size={16} /><input className="control" aria-label="Cari lowongan" placeholder="Cari posisi atau perusahaan..." value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-            <select className="control" aria-label="Filter bidang" value={category} onChange={(event) => setCategory(event.target.value)}>
-              <option>Semua bidang</option>{categories.map((item) => <option key={item}>{item}</option>)}
-            </select>
-          </div>
-          <div className="job-grid">
-            {filtered.length ? filtered.map((job) => <JobCard key={job.id} job={job} />) : (
-              <div className="empty-state">Belum ada lowongan yang cocok dengan pencarianmu.</div>
-            )}
-          </div>
-          <div className="share-banner">
-            <div><h3>Menemukan lowongan yang cocok untuk Helmy?</h3><p>Kirimkan informasinya. Helmy akan meninjaunya sebelum masuk ke daftar bersama.</p></div>
-            <button className="button button-primary" onClick={onSuggest}>Bagikan lowongan <Send size={15} /></button>
-          </div>
-        </section>
-        <footer className="footer">© {new Date().getFullYear()} Helmy Akrim · HelsTJ Job Tracker</footer>
-      </main>
-    </>
-  );
-}
-
-function Stats({ jobs, users, companies, activityCount }: {
-  jobs: Job[];
-  users: number;
   companies: number;
-  activityCount: number;
 }) {
   const applied = jobs.filter((job) => ["applied", "in_process", "rejected"].includes(job.status)).length;
   const items = [
-    { label: "Sudah dilamar", value: applied, caption: "Termasuk proses lanjutan", icon: <Check size={17} /> },
-    { label: "Aktivitas", value: activityCount, caption: "Riwayat tracker", icon: <Clock3 size={17} /> },
-    { label: "Pengguna", value: users, caption: "Akun terdaftar", icon: <Users size={17} /> },
+    { label: "Sudah dilamar", value: applied, caption: "Termasuk diproses dan ditolak", icon: <Check size={17} /> },
+    { label: "Total lowongan", value: jobs.length, caption: "Di dashboard pribadi", icon: <BriefcaseBusiness size={17} /> },
     { label: "Perusahaan", value: companies, caption: "Di daftar tracker", icon: <Building2 size={17} /> },
   ];
   return <div className="stat-grid">{items.map((item) => (
@@ -468,54 +309,98 @@ function JobTable({
   jobs,
   onEdit,
   onDelete,
+  onView,
   onStatus,
 }: {
   jobs: Job[];
   onEdit: (job: Job) => void;
   onDelete: (job: Job) => void;
+  onView: (job: Job) => void;
   onStatus: (job: Job, status: string) => void;
 }) {
   if (!jobs.length) return <div className="empty-state">Belum ada lowongan untuk ditampilkan.</div>;
   return (
-    <div className="table-wrap"><table>
-      <thead><tr><th>POSISI</th><th>PERUSAHAAN</th><th>LOKASI</th><th>STATUS</th><th>BATAS WAKTU</th><th>URL</th><th>AKSI</th></tr></thead>
-      <tbody>{jobs.map((job) => {
+    <div className="table-wrap jobs-table-wrap"><table className="jobs-table">
+      <thead><tr><th>NO.</th><th>POSISI</th><th>PERUSAHAAN</th><th>STATUS</th><th>URL</th><th>AKSI</th></tr></thead>
+      <tbody>{jobs.map((job, index) => {
         const jobUrl = safeExternalUrl(job.applicationUrl) || safeExternalUrl(job.sourceUrl);
         return <tr key={job.id}>
-        <td><div className="table-primary">{job.role}</div><div className="table-secondary">{job.category}</div></td>
-        <td>{job.company}</td><td>{job.location || "Jabodetabek"}</td>
-        <td><select className="control" aria-label={`Status ${job.role}`} value={job.status} onChange={(event) => onStatus(job, event.target.value)}>
-          {Object.entries(STATUS_LABELS).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
-        </select></td>
-        <td>{job.deadline || "—"}</td>
-        <td>{jobUrl ? <a className="table-url" href={jobUrl} target="_blank" rel="noopener noreferrer">{jobUrl}</a> : "—"}</td>
-        <td><div className="row-actions">
-          <button className="small-button" onClick={() => onEdit(job)} aria-label={`Edit ${job.role}`}>Edit</button>
-          <button className="small-button" onClick={() => onDelete(job)} aria-label={`Hapus ${job.role}`}><Trash2 size={13} /></button>
-        </div></td>
-      </tr>;
+          <td>{index + 1}</td>
+          <td><div className="table-primary">{job.role || "—"}</div><div className="table-secondary">{job.category || ""}</div></td>
+          <td>{job.company || "—"}</td>
+          <td><select className="control" aria-label={`Status ${job.role}`} value={job.status} onChange={(event) => onStatus(job, event.target.value)}>
+            {Object.entries(STATUS_LABELS).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+          </select></td>
+          <td>{jobUrl ? <a className="table-url" href={jobUrl} target="_blank" rel="noopener noreferrer">{jobUrl}</a> : "—"}</td>
+          <td><div className="row-actions">
+            <button className="small-button job-action-button" onClick={() => onDelete(job)} aria-label={`Hapus ${job.role}`} title="Hapus"><Trash2 size={14} /></button>
+            <button className="small-button job-action-button" onClick={() => onEdit(job)} aria-label={`Edit ${job.role}`} title="Edit"><Pencil size={14} /></button>
+            <button className="small-button job-action-button" onClick={() => onView(job)} aria-label={`Lihat ${job.role}`} title="Lihat"><Eye size={14} /></button>
+          </div></td>
+        </tr>;
       })}</tbody>
     </table></div>
   );
 }
 
+function JobDetails({ job }: { job: Job }) {
+  const externalLink = (value: string) => {
+    const url = safeExternalUrl(value);
+    return url
+      ? <a className="table-url" href={url} target="_blank" rel="noopener noreferrer">{value}</a>
+      : value || "—";
+  };
+  const fields: { label: string; value: React.ReactNode }[] = [
+    { label: "ID", value: String(job.id) },
+    { label: "Posisi", value: job.role || "—" },
+    { label: "Perusahaan", value: job.company || "—" },
+    { label: "Kategori", value: job.category || "—" },
+    { label: "Lokasi", value: job.location || "Jabodetabek" },
+    { label: "Status", value: STATUS_LABELS[job.status] || job.status || "—" },
+    { label: "Batas waktu", value: job.deadline || "—" },
+    { label: "Sumber", value: job.source || "—" },
+    { label: "URL sumber", value: externalLink(job.sourceUrl) },
+    { label: "Ditambahkan", value: job.createdAt || "—" },
+    { label: "Diperbarui", value: job.updated || "—" },
+  ];
+  return <dl className="job-detail-grid">
+    {fields.map((field) => <div key={field.label}>
+      <dt>{field.label}</dt>
+      <dd>{field.value}</dd>
+    </div>)}
+  </dl>;
+}
+
 export default function TrackerApp() {
   const [session, setSession] = useState<Session>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [users, setUsers] = useState<Account[]>([]);
-  const [activities, setActivities] = useState<Activity[]>([]);
-  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [todos, setTodos] = useState<Todo[]>([]);
   const [dailyNotes, setDailyNotes] = useState<DailyNotesResponse | null>(null);
   const [dailyNoteDraft, setDailyNoteDraft] = useState("");
   const [dailyNoteInitialized, setDailyNoteInitialized] = useState(false);
   const [dailyNoteBusy, setDailyNoteBusy] = useState(false);
+  const [diaryMonth, setDiaryMonth] = useState("");
+  const [diaryStartDate, setDiaryStartDate] = useState("");
+  const [diaryEndDate, setDiaryEndDate] = useState("");
+  const [diaryNotes, setDiaryNotes] = useState<DailyNotesResponse | null>(null);
+  const [diaryLoading, setDiaryLoading] = useState(false);
+  const [diaryExportBusy, setDiaryExportBusy] = useState(false);
+  const [activeDiaryIndex, setActiveDiaryIndex] = useState<number | null>(null);
+  const diaryRequestId = useRef(0);
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState<Page>("dashboard");
   const [selectedCompany, setSelectedCompany] = useState("");
   const [jobModal, setJobModal] = useState<Job | null | "new">(null);
-  const [suggestModal, setSuggestModal] = useState(false);
-  const [accountModal, setAccountModal] = useState(false);
+  const [viewingJob, setViewingJob] = useState<Job | null>(null);
+  const [accountDialog, setAccountDialog] = useState<"profile" | null>(null);
+  const [accountUsername, setAccountUsername] = useState("");
+  const [accountEmail, setAccountEmail] = useState("");
+  const [accountNewPassword, setAccountNewPassword] = useState("");
+  const [pendingAccountUpdate, setPendingAccountUpdate] = useState<PendingAccountUpdate | null>(null);
+  const [verificationCode, setVerificationCode] = useState("");
+  const [newEmailVerificationCode, setNewEmailVerificationCode] = useState("");
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [accountError, setAccountError] = useState("");
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
   const [importBusy, setImportBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -525,6 +410,7 @@ export default function TrackerApp() {
   const [alert, setAlert] = useState("");
   const [todoTitle, setTodoTitle] = useState("");
   const [todoParentId, setTodoParentId] = useState("");
+  const [todoPage, setTodoPage] = useState(0);
 
   function notify(message: string) {
     setAlert(message);
@@ -533,22 +419,29 @@ export default function TrackerApp() {
 
   async function refreshJobs() {
     const result = await api<{ jobs: Job[] }>("/api/jobs");
-    setJobs(result.jobs.map((job) => ({ ...EMPTY_JOB, ...job, location: job.location || "Jabodetabek" })));
+    setJobs(result.jobs.map((job) => ({
+      ...EMPTY_JOB,
+      ...job,
+      status: normalizeJobStatus(job.status),
+      location: job.location || "Jabodetabek",
+    })));
   }
 
-  async function refreshAdminData() {
-    const [userResult, activityResult, suggestionResult, todoResult, dailyNoteResult] = await Promise.all([
-      api<{ users: Account[] }>("/api/users"),
-      api<{ activities: Activity[] }>("/api/activity"),
-      api<{ suggestions: Suggestion[] }>("/api/suggestions"),
+  async function refreshAccountData() {
+    const [todoResult, dailyNoteResult] = await Promise.all([
       api<{ todos: Todo[] }>("/api/todos"),
       api<DailyNotesResponse>("/api/daily-notes"),
     ]);
-    setUsers(userResult.users);
-    setActivities(activityResult.activities);
-    setSuggestions(suggestionResult.suggestions);
     setTodos(todoResult.todos);
     setDailyNotes(dailyNoteResult);
+    if (!diaryMonth) {
+      const currentMonth = dailyNoteResult.todayDate.slice(0, 7);
+      const dateRange = getDiaryMonthRange(currentMonth);
+      setDiaryMonth(currentMonth);
+      setDiaryStartDate(dateRange.start);
+      setDiaryEndDate(dateRange.end);
+      setDiaryNotes(dailyNoteResult);
+    }
     if (!dailyNoteInitialized) {
       setDailyNoteDraft(dailyNoteResult.notes.find((note) => note.note_date === dailyNoteResult.todayDate)?.note ?? "");
       setDailyNoteInitialized(true);
@@ -559,17 +452,23 @@ export default function TrackerApp() {
     let active = true;
     async function initialize() {
       try {
-        const [jobsResult, sessionResult] = await Promise.all([
-          api<{ jobs: Job[] }>("/api/jobs"),
-          api<{ authenticated: boolean }>("/api/session"),
-        ]);
+        const sessionResult = await api<{ authenticated: boolean }>("/api/session");
         if (!active) return;
-        setJobs(jobsResult.jobs.map((job) => ({ ...EMPTY_JOB, ...job, location: job.location || "Jabodetabek" })));
         if (sessionResult.authenticated) {
           const config = await api<{ currentUser: Session }>("/api/config");
           if (!active) return;
           setSession(config.currentUser);
-          if (config.currentUser?.role === "admin") await refreshAdminData();
+          const jobsResult = await api<{ jobs: Job[] }>("/api/jobs");
+          if (!active) return;
+          setJobs(jobsResult.jobs.map((job) => ({
+            ...EMPTY_JOB,
+            ...job,
+            status: normalizeJobStatus(job.status),
+            location: job.location || "Jabodetabek",
+          })));
+          await refreshAccountData();
+        } else {
+          setSession(null);
         }
       } catch (error) {
         if (active) notify(error instanceof Error ? error.message : "Aplikasi gagal dimuat.");
@@ -595,7 +494,7 @@ export default function TrackerApp() {
     return [...grouped.values()].sort((a, b) => a.name.localeCompare(b.name, "id"));
   }, [jobs]);
 
-  const filteredAdminJobs = jobs.filter((job) => {
+  const filteredJobs = jobs.filter((job) => {
     const search = `${job.company} ${job.role} ${job.category} ${job.location}`.toLowerCase();
     return search.includes(query.toLowerCase())
       && (statusFilter === "all" || job.status === statusFilter)
@@ -607,7 +506,7 @@ export default function TrackerApp() {
       await api("/api/logout", { method: "POST" });
       setSession(null);
       setPage("dashboard");
-      notify("Kamu sudah keluar dari dashboard admin.");
+      notify("Kamu sudah keluar dari dashboard.");
     } catch (error) {
       notify(error instanceof Error ? error.message : "Gagal keluar.");
     }
@@ -616,7 +515,7 @@ export default function TrackerApp() {
   async function saveJobs(nextJobs: Job[]) {
     await api("/api/jobs", { method: "PUT", body: JSON.stringify({ jobs: nextJobs }) });
     await refreshJobs();
-    await refreshAdminData();
+    await refreshAccountData();
   }
 
   async function exportJobs() {
@@ -743,7 +642,7 @@ export default function TrackerApp() {
         const existing = nextJobs[idx];
         const hasExplicitCategory = Boolean(incoming.hasExplicitCategory ?? (incoming.category && incoming.category.trim() !== "Lainnya"));
         const hasExplicitLocation = Boolean(incoming.hasExplicitLocation ?? (incoming.location && incoming.location.trim() !== "Jabodetabek"));
-        const hasExplicitStatus = Boolean(incoming.hasExplicitStatus ?? (incoming.status && incoming.status.trim() !== "to_apply"));
+        const hasExplicitStatus = Boolean(incoming.hasExplicitStatus ?? (incoming.status && incoming.status.trim() !== "watchlist"));
 
         nextJobs[idx] = {
           ...existing,
@@ -755,7 +654,7 @@ export default function TrackerApp() {
           location: hasExplicitLocation ? (incoming.location?.trim() || "Jabodetabek") : (existing.location || "Jabodetabek"),
           sector: incoming.sector?.trim() || existing.sector || "",
           employerType: incoming.employerType?.trim() || existing.employerType || "",
-          status: hasExplicitStatus ? (incoming.status?.trim() || "to_apply") : (existing.status || "to_apply"),
+          status: hasExplicitStatus ? (incoming.status?.trim() || "watchlist") : (existing.status || "watchlist"),
           deadline: incoming.deadline?.trim() || existing.deadline || "",
           source: incoming.source?.trim() || existing.source || "",
           sourceUrl: incoming.sourceUrl?.trim() || existing.sourceUrl || "",
@@ -779,7 +678,7 @@ export default function TrackerApp() {
           location: incoming.location?.trim() || "Jabodetabek",
           sector: incoming.sector?.trim() || "",
           employerType: incoming.employerType?.trim() || "",
-          status: incoming.status?.trim() || "to_apply",
+          status: incoming.status?.trim() || "watchlist",
           deadline: incoming.deadline?.trim() || "",
           source: incoming.source?.trim() || "",
           sourceUrl: incoming.sourceUrl?.trim() || "",
@@ -857,83 +756,12 @@ export default function TrackerApp() {
     }
   }
 
-  async function suggestJob(draft: Omit<Job, "id">, submitter: Submitter) {
-    await api("/api/suggestions", {
-      method: "POST",
-      body: JSON.stringify({
-        ...draft,
-        submitterName: submitter.name,
-        relationship: submitter.relationship,
-      }),
-    });
-    setSuggestModal(false);
-    notify("Terima kasih! Info lowongan sudah dikirim untuk ditinjau.");
-  }
-
-  async function decideSuggestion(id: number, decision: "approve" | "reject") {
-    try {
-      await api(`/api/suggestions/${id}`, { method: "PATCH", body: JSON.stringify({ decision }) });
-      await Promise.all([refreshJobs(), refreshAdminData()]);
-      notify(decision === "approve" ? "Lowongan diterbitkan." : "Saran ditolak.");
-    } catch (error) {
-      notify(error instanceof Error ? error.message : "Saran gagal diproses.");
-    }
-  }
-
-  async function addAccount(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    try {
-      await api("/api/users", {
-        method: "POST",
-        body: JSON.stringify({
-          username: form.get("username"),
-          password: form.get("password"),
-        }),
-      });
-      setAccountModal(false);
-      await refreshAdminData();
-      notify("Akun pengguna berhasil dibuat.");
-    } catch (error) {
-      notify(error instanceof Error ? error.message : "Akun gagal dibuat.");
-    }
-  }
-
-  async function removeAccount(user: Account) {
-    if (!window.confirm(`Hapus akun ${user.username}?`)) return;
-    try {
-      await api(`/api/users/${user.id}`, { method: "DELETE" });
-      await refreshAdminData();
-      notify("Akun pengguna dihapus.");
-    } catch (error) {
-      notify(error instanceof Error ? error.message : "Akun gagal dihapus.");
-    }
-  }
-
-  async function deleteActivity(activity: Activity) {
-    if (!window.confirm(`Hapus aktivitas "${activity.summary}"?`)) return;
-    try {
-      await api(`/api/activity/${activity.id}`, { method: "DELETE" });
-      await refreshAdminData();
-      notify("Aktivitas berhasil dihapus.");
-    } catch (error) {
-      notify(error instanceof Error ? error.message : "Aktivitas gagal dihapus.");
-    }
-  }
-
-  async function clearActivities() {
-    if (!window.confirm("Kosongkan seluruh riwayat aktivitas? Tindakan ini tidak dapat dibatalkan.")) return;
-    try {
-      await api("/api/activity", { method: "DELETE" });
-      await refreshAdminData();
-      notify("Riwayat aktivitas berhasil dikosongkan.");
-    } catch (error) {
-      notify(error instanceof Error ? error.message : "Riwayat aktivitas gagal dikosongkan.");
-    }
-  }
-
   async function addTodo(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (todoParentId && !todoOptions.some((todo) => String(todo.id) === todoParentId)) {
+      notify("Subtugas hanya bisa ditambahkan ke tugas utama yang belum selesai.");
+      return;
+    }
     try {
       await api("/api/todos", {
         method: "POST",
@@ -943,7 +771,9 @@ export default function TrackerApp() {
         }),
       });
       setTodoTitle("");
-      await refreshAdminData();
+      setTodoParentId("");
+      setTodoPage(0);
+      await refreshAccountData();
       notify("Tugas berhasil ditambahkan.");
     } catch (error) {
       notify(error instanceof Error ? error.message : "Tugas gagal ditambahkan.");
@@ -956,7 +786,11 @@ export default function TrackerApp() {
         method: "PATCH",
         body: JSON.stringify({ completed: !todo.completed }),
       });
-      await refreshAdminData();
+      if (!todo.completed && todo.parent_id === null && String(todo.id) === todoParentId) {
+        setTodoParentId("");
+      }
+      setTodoPage(0);
+      await refreshAccountData();
     } catch (error) {
       notify(error instanceof Error ? error.message : "Status tugas gagal diperbarui.");
     }
@@ -969,7 +803,7 @@ export default function TrackerApp() {
       : `Hapus tugas "${todo.title}"?`)) return;
     try {
       await api(`/api/todos/${todo.id}`, { method: "DELETE" });
-      await refreshAdminData();
+      await refreshAccountData();
       notify("Tugas berhasil dihapus.");
     } catch (error) {
       notify(error instanceof Error ? error.message : "Tugas gagal dihapus.");
@@ -982,22 +816,116 @@ export default function TrackerApp() {
       const parentId = todo.parent_id ?? 0;
       children.set(parentId, [...(children.get(parentId) ?? []), todo]);
     }
+    for (const childrenForParent of children.values()) {
+      childrenForParent.sort((a, b) => Number(Boolean(a.completed)) - Number(Boolean(b.completed)) || a.id - b.id);
+    }
     return children;
   }, [todos]);
-  const todoOptions = useMemo(() => {
-    const options: { todo: Todo; depth: number }[] = [];
+  const todoOptions = useMemo(
+    () => (todoChildren.get(0) ?? []).filter((todo) => !todo.completed),
+    [todoChildren],
+  );
+  const todoEntries = useMemo(() => {
+    const entries: { todo: Todo; depth: number }[] = [];
     function collect(parentId: number, depth: number) {
       for (const todo of todoChildren.get(parentId) ?? []) {
-        options.push({ todo, depth });
+        entries.push({ todo, depth });
         collect(todo.id, depth + 1);
       }
     }
     collect(0, 0);
-    return options;
+    return entries.sort(
+      (a, b) => Number(Boolean(a.todo.completed)) - Number(Boolean(b.todo.completed)) || a.todo.id - b.todo.id,
+    );
   }, [todoChildren]);
+  const todoPageCount = Math.max(1, Math.ceil(todoEntries.length / 10));
+  const currentTodoPage = Math.min(todoPage, todoPageCount - 1);
+  const pageTodos = todoEntries.slice(currentTodoPage * 10, currentTodoPage * 10 + 10);
   const completedTodoCount = todos.filter((todo) => todo.completed).length;
   const todayNote = dailyNotes?.notes.find((note) => note.note_date === dailyNotes.todayDate);
-  const yesterdayNote = dailyNotes?.notes.find((note) => note.note_date === dailyNotes.yesterdayDate);
+  const diaryEntries = diaryNotes?.notes.filter((note) => note.note.trim()) ?? [];
+  const diaryRangeInvalid = !diaryStartDate || !diaryEndDate || diaryStartDate > diaryEndDate;
+  const diaryRangeEntries = diaryRangeInvalid
+    ? []
+    : diaryEntries.filter((entry) => entry.note_date >= diaryStartDate && entry.note_date <= diaryEndDate);
+  const activeDiaryEntry = activeDiaryIndex === null ? null : diaryRangeEntries[activeDiaryIndex] ?? null;
+
+  function openProfile() {
+    if (!pendingAccountUpdate && session) {
+      setAccountUsername(session.username);
+      setAccountEmail(session.email ?? "");
+      setAccountNewPassword("");
+    }
+    setAccountError("");
+    setAccountDialog("profile");
+  }
+
+  async function requestAccountVerification(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
+    setAccountBusy(true);
+    setAccountError("");
+    try {
+      const result = await api<PendingAccountUpdate>("/api/account/verification", {
+        method: "POST",
+        body: JSON.stringify({
+          username: accountUsername,
+          email: accountEmail,
+          newPassword: accountNewPassword,
+        }),
+      });
+      setPendingAccountUpdate(result);
+      setVerificationCode("");
+      setNewEmailVerificationCode("");
+      setAccountNewPassword("");
+    } catch (error) {
+      setAccountError(error instanceof Error ? error.message : "Kode verifikasi gagal dikirim.");
+    } finally {
+      setAccountBusy(false);
+    }
+  }
+
+  async function resendAccountVerification() {
+    setAccountBusy(true);
+    setAccountError("");
+    try {
+      const result = await api<PendingAccountUpdate>("/api/account/verification/resend", {
+        method: "POST",
+      });
+      setPendingAccountUpdate(result);
+      setVerificationCode("");
+      setNewEmailVerificationCode("");
+    } catch (error) {
+      setAccountError(error instanceof Error ? error.message : "Kode verifikasi gagal dikirim.");
+    } finally {
+      setAccountBusy(false);
+    }
+  }
+
+  async function verifyAccountUpdate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setAccountBusy(true);
+    setAccountError("");
+    try {
+      const result = await api<{ username: string; email: string }>("/api/account/verify", {
+        method: "POST",
+        body: JSON.stringify({
+          currentCode: verificationCode,
+          newEmailCode: newEmailVerificationCode,
+        }),
+      });
+      setSession((current) => current ? { ...current, username: result.username, email: result.email } : current);
+      setPendingAccountUpdate(null);
+      setAccountDialog(null);
+      setVerificationCode("");
+      setNewEmailVerificationCode("");
+      setAccountNewPassword("");
+      notify("Perubahan akun berhasil diverifikasi dan disimpan.");
+    } catch (error) {
+      setAccountError(error instanceof Error ? error.message : "Kode verifikasi tidak valid.");
+    } finally {
+      setAccountBusy(false);
+    }
+  }
 
   async function saveDailyNote(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1008,6 +936,7 @@ export default function TrackerApp() {
         body: JSON.stringify({ note: dailyNoteDraft }),
       });
       setDailyNotes(result);
+      if (diaryMonth === result.todayDate.slice(0, 7)) setDiaryNotes(result);
       setDailyNoteDraft(result.notes.find((note) => note.note_date === result.todayDate)?.note ?? "");
       setDailyNoteInitialized(true);
       notify("Catatan hari ini berhasil disimpan.");
@@ -1027,7 +956,78 @@ export default function TrackerApp() {
     });
   }
 
-  function renderTodo(todo: Todo, depth = 0): React.ReactNode {
+  function formatDiaryMonth(month: string): string {
+    return new Date(`${month}-01T12:00:00`).toLocaleDateString("id-ID", {
+      month: "long",
+      year: "numeric",
+    });
+  }
+
+  async function changeDiaryMonth(month: string) {
+    setDiaryMonth(month);
+    const dateRange = getDiaryMonthRange(month);
+    setDiaryStartDate(dateRange.start);
+    setDiaryEndDate(dateRange.end);
+    setActiveDiaryIndex(null);
+    const requestId = ++diaryRequestId.current;
+    if (!month || !dateRange.start) {
+      setDiaryNotes(null);
+      setDiaryLoading(false);
+      return;
+    }
+    if (month === dailyNotes?.todayDate.slice(0, 7) && dailyNotes) {
+      setDiaryNotes(dailyNotes);
+      setDiaryLoading(false);
+      return;
+    }
+
+    setDiaryNotes(null);
+    setDiaryLoading(true);
+    try {
+      const result = await api<DailyNotesResponse>(`/api/daily-notes?month=${encodeURIComponent(month)}`);
+      if (requestId === diaryRequestId.current) setDiaryNotes(result);
+    } catch (error) {
+      if (requestId === diaryRequestId.current) {
+        notify(error instanceof Error ? error.message : "Diary gagal dimuat.");
+      }
+    } finally {
+      if (requestId === diaryRequestId.current) setDiaryLoading(false);
+    }
+  }
+
+  async function exportDiary() {
+    if (!diaryMonth || diaryRangeInvalid || diaryRangeEntries.length === 0) return;
+    setDiaryExportBusy(true);
+    try {
+      const children = [
+        new Paragraph({
+          text: `Diary ${formatDiaryMonth(diaryMonth)} (${formatNoteDate(diaryStartDate)} - ${formatNoteDate(diaryEndDate)})`,
+          heading: HeadingLevel.TITLE,
+        }),
+        ...diaryRangeEntries.flatMap((entry) => [
+          new Paragraph({ text: formatNoteDate(entry.note_date), heading: HeadingLevel.HEADING_1 }),
+          ...entry.note.split(/\r?\n/).map((line) => new Paragraph({ text: line || " " })),
+        ]),
+      ];
+      const docxDocument = new Document({ sections: [{ children }] });
+      const blob = await Packer.toBlob(docxDocument);
+      const downloadUrl = URL.createObjectURL(blob);
+      const link = window.document.createElement("a");
+      link.href = downloadUrl;
+      link.download = `diary-${diaryStartDate}-to-${diaryEndDate}.docx`;
+      window.document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+      notify("Diary berhasil diekspor ke DOCX.");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Ekspor diary gagal.");
+    } finally {
+      setDiaryExportBusy(false);
+    }
+  }
+
+  function renderTodo(todo: Todo, number: number, depth = 0): React.ReactNode {
     return (
       <div className={`todo-task ${depth ? "todo-task-child" : ""}`} key={todo.id}>
         <div className="todo-task-row">
@@ -1038,13 +1038,13 @@ export default function TrackerApp() {
               onChange={() => void toggleTodo(todo)}
               aria-label={`Tandai ${todo.title} ${todo.completed ? "belum selesai" : "selesai"}`}
             />
+            <span className="todo-number">{number}.</span>
             <span>{todo.title}</span>
           </label>
           <button className="small-button todo-delete" onClick={() => void deleteTodo(todo)} aria-label={`Hapus ${todo.title}`}>
             <Trash2 size={13} />
           </button>
         </div>
-        {(todoChildren.get(todo.id) ?? []).map((child) => renderTodo(child, depth + 1))}
       </div>
     );
   }
@@ -1059,40 +1059,35 @@ export default function TrackerApp() {
 
   return (
     <div className="shell">
-      <Topbar
+      {session && <Topbar
         session={session}
         page={page}
-        pendingCount={suggestions.length}
         onNavigate={(target) => {
           setPage(target);
           setSelectedCompany("");
           if (target === "jobs") setJobCompanyFilter("all");
         }}
         onLogout={() => void logout()}
-      />
-      {loading ? <main className="content loading">Memuat daftar lowongan...</main> : session?.role === "admin" ? (
+        onProfile={openProfile}
+      />}
+      {loading ? <main className="content loading">Memuat dashboard...</main> : !session ? (
+        <main className="login-wrap login-root-wrap"><AuthForm /></main>
+      ) : (
         <main className="content admin-layout">
           <section className="admin-page">
             {page === "dashboard" && <>
-              <div className="admin-title"><div><h1>Dashboard</h1><p>Ringkasan aktivitas HelsTJ hari ini.</p></div><span className="pill"><ShieldCheck size={13} /> Admin</span></div>
-              <Stats jobs={jobs} users={users.length} companies={companies.length} activityCount={activities.length} />
+              <div className="admin-title"><div><h1>Dashboard</h1><p>Ringkasan tracker pribadi kamu.</p></div></div>
+              <Stats jobs={jobs} companies={companies.length} />
               <div className="panel">
                 <div className="panel-heading"><div><h2>Perusahaan dalam tracker</h2><p>Kelola perusahaan dan lowongan yang sedang dilacak.</p></div>
-                  <button className="small-button" onClick={() => setPage("companies")}>Lihat semua <ChevronRight size={13} /></button>
+                  <button className="small-button" onClick={() => { setSelectedCompany(""); setJobCompanyFilter("all"); setPage("jobs"); }}>Lihat semua lowongan <ChevronRight size={13} /></button>
                 </div>
                 <CompanyTable companies={companies.slice(0, 5)} onOpen={openCompany} />
               </div>
             </>}
 
-            {page === "companies" && <>
-              <div className="admin-title"><div><h1>Perusahaan</h1><p>Perusahaan dan lokasi lowongan di tracker kamu.</p></div></div>
-              <div className="panel"><div className="panel-heading"><div><h2>Daftar perusahaan</h2><p>{companies.length} perusahaan terpantau</p></div></div>
-                <CompanyTable companies={companies} onOpen={openCompany} />
-              </div>
-            </>}
-
             {page === "jobs" && <>
-              <div className="admin-title"><div>{selectedCompany && <button className="button button-quiet" onClick={() => { setSelectedCompany(""); setJobCompanyFilter("all"); setPage("companies"); }}><ArrowLeft size={15} /> Kembali ke perusahaan</button>}
+              <div className="admin-title"><div>{selectedCompany && <button className="button button-quiet" onClick={() => { setSelectedCompany(""); setJobCompanyFilter("all"); }}><ArrowLeft size={15} /> Kembali ke semua lowongan</button>}
                 <h1>{selectedCompany || "Daftar lowongan"}</h1><p>{selectedCompany ? "Lowongan yang dilacak dari perusahaan ini." : "Atur, cari, dan perbarui lowongan tracker."}</p></div>
                 <div className="jobs-actions">
                   <input ref={fileInput} className="visually-hidden" type="file" accept=".xlsx,.csv" aria-label="Pilih file Excel atau CSV" onChange={(event) => {
@@ -1112,60 +1107,15 @@ export default function TrackerApp() {
                   <select className="control" aria-label="Filter perusahaan" value={jobCompanyFilter} onChange={(event) => setJobCompanyFilter(event.target.value)}>
                     <option value="all">Semua perusahaan</option>{companies.map((company) => <option key={company.name} value={company.name.toLowerCase()}>{company.name}</option>)}
                   </select>
-                  <span className="job-count"><Filter size={13} /> {filteredAdminJobs.length} hasil</span>
+                  <span className="job-count"><Filter size={13} /> {filteredJobs.length} hasil</span>
                 </div>
-                <JobTable jobs={filteredAdminJobs} onEdit={(job) => setJobModal(job)} onDelete={(job) => void deleteJob(job)} onStatus={(job, status) => void updateStatus(job, status)} />
-              </div>
-            </>}
-
-            {page === "users" && <>
-              <div className="admin-title"><div><h1>Pengguna</h1><p>Kelola akses akun ke tracker bersama.</p></div><button className="button button-primary" onClick={() => setAccountModal(true)}><Users size={15} /> Tambah pengguna</button></div>
-              <div className="panel"><div className="panel-heading"><div><h2>Akun terdaftar</h2><p>Pengguna dapat melihat tracker dan mengusulkan lowongan.</p></div></div>
-                {users.length === 0 ? <div className="empty-state">Belum ada akun.</div> : <div className="table-wrap"><table><thead><tr><th>NAMA PENGGUNA</th><th>PERAN</th><th>STATUS</th><th>DIBUAT</th><th>AKSI</th></tr></thead>
-                  <tbody>{users.map((user) => <tr key={user.id}><td className="table-primary">{user.username}</td><td>{user.role}</td><td><span className="pill">{user.active ? "Aktif" : "Nonaktif"}</span></td><td>{new Date(user.created_at).toLocaleDateString("id-ID")}</td><td>{user.role !== "admin" && <button className="small-button" onClick={() => void removeAccount(user)}><Trash2 size={13} /> Hapus</button>}</td></tr>)}</tbody>
-                </table></div>}
-              </div>
-            </>}
-
-            {page === "activity" && <>
-              <div className="admin-title"><div><h1>Aktivitas</h1><p>Konfirmasi kiriman teman dan lihat perubahan tracker.</p></div>
-                {suggestions.length > 0 && <span className="pill">{suggestions.length} menunggu konfirmasi</span>}</div>
-              <div className="panel review-panel"><div className="panel-heading"><div><h2>Kiriman menunggu konfirmasi</h2><p>Lowongan baru hanya tampil di halaman depan setelah kamu konfirmasi.</p></div></div>
-                {suggestions.length === 0 ? <div className="empty-state">Tidak ada kiriman yang menunggu konfirmasi.</div> : <div className="review-list">
-                  {suggestions.map((item) => {
-                    let suggested: Partial<Job> = {};
-                    let valid = true;
-                    try { suggested = JSON.parse(item.job_json) as Partial<Job>; } catch { valid = false; }
-                    return <article className="review-card" key={item.id}>
-                      <div className="review-heading"><div>
-                        <span className="review-kicker">DIKIRIM OLEH</span>
-                        <h3>{item.submitter_name || "Pengirim sebelumnya"}</h3>
-                        <p>{item.relationship || "Hubungan belum dicatat"} · {new Date(item.submitted_at.replace(" ", "T") + "Z").toLocaleString("id-ID")}</p>
-                      </div><span className="pill">Menunggu</span></div>
-                      <div className="review-job">
-                        <div className="review-company">{suggested.company || "Perusahaan tidak tersedia"}</div>
-                        <strong>{suggested.role || (valid ? "Posisi tidak tersedia" : "Data tidak valid")}</strong>
-                        <span>{suggested.location || "Jabodetabek"}{suggested.category ? ` · ${suggested.category}` : ""}{suggested.source ? ` · ${suggested.source}` : ""}</span>
-                        {suggested.note && <p>{suggested.note}</p>}
-                        {(suggested.sourceUrl || suggested.applicationUrl) && <div className="review-links">
-                          {suggested.sourceUrl && <a href={suggested.sourceUrl} target="_blank" rel="noreferrer">Lihat sumber</a>}
-                          {suggested.applicationUrl && <a href={suggested.applicationUrl} target="_blank" rel="noreferrer">Link lamaran</a>}
-                        </div>}
-                      </div>
-                      <div className="review-actions">
-                        <button className="button button-secondary" onClick={() => void decideSuggestion(item.id, "reject")}><X size={14} /> Tolak</button>
-                        <button className="button button-primary" disabled={!valid} onClick={() => void decideSuggestion(item.id, "approve")}><Check size={14} /> Konfirmasi & tampilkan</button>
-                      </div>
-                    </article>;
-                  })}
-                </div>}
-              </div>
-              <div className="panel"><div className="panel-heading"><div><h2>Riwayat terbaru</h2><p>Aktivitas terakhir yang tercatat di sistem.</p></div>
-                <button className="button button-danger" disabled={activities.length === 0} onClick={() => void clearActivities()}><Trash2 size={14} /> Kosongkan aktivitas</button>
-              </div>
-                {activities.length === 0 ? <div className="empty-state">Belum ada aktivitas tercatat.</div> : <div className="table-wrap"><table><thead><tr><th>AKTIVITAS</th><th>OLEH</th><th>WAKTU</th><th>AKSI</th></tr></thead>
-                  <tbody>{activities.map((item) => <tr key={item.id}><td>{item.summary}</td><td>{item.actor_username}</td><td>{new Date(item.created_at.replace(" ", "T") + "Z").toLocaleString("id-ID")}</td><td><button className="small-button" aria-label={`Hapus aktivitas ${item.summary}`} onClick={() => void deleteActivity(item)}><Trash2 size={13} /> Hapus</button></td></tr>)}</tbody>
-                </table></div>}
+                <JobTable
+                  jobs={filteredJobs}
+                  onEdit={(job) => setJobModal(job)}
+                  onDelete={(job) => void deleteJob(job)}
+                  onView={setViewingJob}
+                  onStatus={(job, status) => void updateStatus(job, status)}
+                />
               </div>
             </>}
 
@@ -1176,7 +1126,7 @@ export default function TrackerApp() {
               </div>
                 <div className="todo-columns">
                   <div className="panel todo-panel">
-                    <div className="panel-heading"><div><h2>Daftar tugas</h2><p>Tugas dan subtugas hanya bisa dilihat serta dikelola oleh admin.</p></div></div>
+                    <div className="panel-heading"><div><h2>Daftar tugas</h2><p>Tugas dan subtugas tersimpan di akun pribadimu.</p></div></div>
                     <form className="todo-form" onSubmit={(event) => void addTodo(event)}>
                       <input
                         className="control"
@@ -1194,19 +1144,38 @@ export default function TrackerApp() {
                         onChange={(event) => setTodoParentId(event.target.value)}
                       >
                         <option value="">Tugas utama</option>
-                        {todoOptions.map(({ todo, depth }) => (
+                        {todoOptions.map((todo) => (
                           <option key={todo.id} value={todo.id}>
-                            {"　".repeat(depth)}↳ {todo.title}
+                            ↳ {todo.title}
                           </option>
                         ))}
                       </select>
                       <button className="button button-primary"><ListTodo size={15} /> Tambah tugas</button>
                     </form>
                     <div className="todo-list">
-                      {(todoChildren.get(0) ?? []).length
-                        ? (todoChildren.get(0) ?? []).map((todo) => renderTodo(todo))
+                      {todoEntries.length
+                        ? pageTodos.map(({ todo, depth }, index) => renderTodo(todo, currentTodoPage * 10 + index + 1, depth))
                         : <div className="empty-state">Belum ada tugas. Tambahkan tugas pertamamu di atas.</div>}
                     </div>
+                    {todoPageCount > 1 && <div className="todo-pagination" aria-label="Navigasi halaman tugas">
+                      <button
+                        className="small-button"
+                        onClick={() => setTodoPage(Math.max(0, currentTodoPage - 1))}
+                        disabled={currentTodoPage === 0}
+                        aria-label="Halaman sebelumnya"
+                      >
+                        <ChevronLeft size={15} /> Sebelumnya
+                      </button>
+                      <span>Halaman {currentTodoPage + 1} dari {todoPageCount}</span>
+                      <button
+                        className="small-button"
+                        onClick={() => setTodoPage(Math.min(todoPageCount - 1, currentTodoPage + 1))}
+                        disabled={currentTodoPage >= todoPageCount - 1}
+                        aria-label="Halaman berikutnya"
+                      >
+                        Berikutnya <ChevronRight size={15} />
+                      </button>
+                    </div>}
                   </div>
                   <section className="panel daily-note-panel">
                     <div className="panel-heading">
@@ -1228,25 +1197,95 @@ export default function TrackerApp() {
                         {dailyNoteBusy ? "Menyimpan..." : todayNote ? "Perbarui catatan" : "Simpan catatan"}
                       </button>
                     </form>}
-                    <div className="daily-note-history">
-                      <h3>Kemarin</h3>
-                      <span className="daily-note-date">{dailyNotes ? formatNoteDate(dailyNotes.yesterdayDate) : ""}</span>
-                      {yesterdayNote?.note
-                        ? <p className="daily-note-previous">{yesterdayNote.note}</p>
-                        : <p className="daily-note-empty">Belum ada catatan untuk kemarin.</p>}
+                    <div className="daily-diary">
+                      <div className="daily-diary-heading">
+                        <div>
+                          <h3>Diary</h3>
+                          <span className="daily-note-date">{diaryMonth ? formatDiaryMonth(diaryMonth) : ""}</span>
+                        </div>
+                        <div className="daily-diary-actions">
+                          <label className="daily-diary-field">Bulan
+                            <input
+                              className="control daily-diary-month"
+                              type="month"
+                              aria-label="Pilih bulan diary"
+                              value={diaryMonth}
+                              onChange={(event) => void changeDiaryMonth(event.target.value)}
+                            />
+                          </label>
+                          <div className="daily-diary-range">
+                            <label className="daily-diary-field">Dari
+                              <input
+                                className="control daily-diary-date"
+                                type="date"
+                                aria-label="Tanggal awal diary"
+                                value={diaryStartDate}
+                                min={getDiaryMonthRange(diaryMonth).start}
+                                max={getDiaryMonthRange(diaryMonth).end}
+                                onChange={(event) => {
+                                  setDiaryStartDate(event.target.value);
+                                  setActiveDiaryIndex(null);
+                                }}
+                              />
+                            </label>
+                            <label className="daily-diary-field">Sampai
+                              <input
+                                className="control daily-diary-date"
+                                type="date"
+                                aria-label="Tanggal akhir diary"
+                                value={diaryEndDate}
+                                min={getDiaryMonthRange(diaryMonth).start}
+                                max={getDiaryMonthRange(diaryMonth).end}
+                                onChange={(event) => {
+                                  setDiaryEndDate(event.target.value);
+                                  setActiveDiaryIndex(null);
+                                }}
+                              />
+                            </label>
+                          </div>
+                          <button
+                            className="button button-secondary"
+                            type="button"
+                            disabled={diaryLoading || diaryRangeInvalid || diaryRangeEntries.length === 0}
+                            onClick={() => setActiveDiaryIndex(0)}
+                          >
+                            Lihat
+                          </button>
+                          <button
+                            className="button button-secondary"
+                            type="button"
+                            disabled={diaryExportBusy || diaryLoading || diaryRangeInvalid || diaryRangeEntries.length === 0}
+                            onClick={() => void exportDiary()}
+                          >
+                            <Download size={14} /> {diaryExportBusy ? "Mengekspor..." : "Ekspor DOCX"}
+                          </button>
+                        </div>
+                      </div>
+                      {diaryLoading
+                        ? <p className="daily-note-empty">Memuat diary...</p>
+                        : diaryRangeInvalid
+                          ? <p className="daily-note-empty">Tanggal awal harus sama dengan atau sebelum tanggal akhir.</p>
+                          : diaryRangeEntries.length > 0
+                            ? <p className="daily-note-empty">{diaryRangeEntries.length} catatan tersedia pada rentang tanggal ini.</p>
+                            : <p className="daily-note-empty">Belum ada catatan pada rentang tanggal ini.</p>}
                     </div>
-                    <p className="daily-note-retention">Catatan hari ini dan kemarin disimpan. Catatan yang lebih lama akan dihapus otomatis.</p>
+                    <p className="daily-note-retention">Pilih bulan dan rentang tanggal. Rentang satu hari juga bisa dipilih.</p>
                   </section>
                 </div>
             </>}
           </section>
         </main>
-      ) : (
-        <PublicLanding jobs={jobs} onSuggest={() => setSuggestModal(true)} />
       )}
 
-      {jobModal !== null && session?.role === "admin" && <Modal title={jobModal === "new" ? "Tambah lowongan" : "Edit lowongan"} description="Detail lowongan akan tersimpan di tracker bersama." onClose={() => setJobModal(null)}>
+      {jobModal !== null && session && <Modal title={jobModal === "new" ? "Tambah lowongan" : "Edit lowongan"} description="Detail lowongan hanya tersimpan di dashboard pribadimu." onClose={() => setJobModal(null)}>
         <JobFields initial={jobModal === "new" ? EMPTY_JOB : jobModal} submitLabel={jobModal === "new" ? "Tambah lowongan" : "Simpan perubahan"} onSubmit={saveJob} />
+      </Modal>}
+      {viewingJob && <Modal
+        title={`${viewingJob.role} — ${viewingJob.company}`}
+        description="Detail lengkap lowongan."
+        onClose={() => setViewingJob(null)}
+      >
+        <JobDetails job={viewingJob} />
       </Modal>}
       {importPreview && <Modal
         title="Pratinjau impor lowongan"
@@ -1275,7 +1314,7 @@ export default function TrackerApp() {
                 </td>
                 <td>{job.role}</td>
                 <td>{job.location || "Jabodetabek"}</td>
-                <td>{STATUS_LABELS[job.status || "to_apply"] || "Belum dilamar"}</td>
+                <td>{STATUS_LABELS[normalizeJobStatus(job.status)]}</td>
               </tr>
             );
           })}</tbody>
@@ -1288,17 +1327,124 @@ export default function TrackerApp() {
           </button>
         </div>
       </Modal>}
-      {suggestModal && <Modal title="Bagikan lowongan" description="Kenalkan dirimu dahulu, lalu isi detail lowongan. Semua kiriman menunggu konfirmasi Helmy." onClose={() => setSuggestModal(false)}>
-        <SuggestionFlow onSubmit={suggestJob} />
+      {activeDiaryEntry && activeDiaryIndex !== null && <Modal
+        title="Catatan harian"
+        description={formatNoteDate(activeDiaryEntry.note_date)}
+        onClose={() => setActiveDiaryIndex(null)}
+      >
+        <p className="daily-diary-popup-text">{activeDiaryEntry.note}</p>
+        <div className="dialog-actions daily-diary-popup-actions">
+          {diaryRangeEntries.length > 1 && <>
+            <button
+              className="button button-secondary"
+              type="button"
+              disabled={activeDiaryIndex === 0}
+              onClick={() => setActiveDiaryIndex((index) => Math.max(0, (index ?? 0) - 1))}
+            >
+              Sebelumnya
+            </button>
+            <span>{activeDiaryIndex + 1} / {diaryRangeEntries.length}</span>
+            <button
+              className="button button-secondary"
+              type="button"
+              disabled={activeDiaryIndex >= diaryRangeEntries.length - 1}
+              onClick={() => setActiveDiaryIndex((index) => Math.min(diaryRangeEntries.length - 1, (index ?? 0) + 1))}
+            >
+              Selanjutnya
+            </button>
+          </>}
+        </div>
       </Modal>}
-      {accountModal && <Modal title="Tambah pengguna" description="Kredensial awal dibagikan secara pribadi." onClose={() => setAccountModal(false)}>
-        <form onSubmit={(event) => void addAccount(event)}>
-          <div className="form-grid">
-            <label className="form-field span-two">Nama pengguna<input className="control" name="username" required minLength={3} maxLength={32} pattern="[A-Za-z0-9._-]+" autoComplete="off" /></label>
-            <label className="form-field span-two">Kata sandi awal<input className="control" type="password" name="password" required minLength={12} maxLength={256} autoComplete="new-password" /><span className="table-secondary">Minimal 12 karakter. Jangan gunakan kata sandi yang dipakai di layanan lain.</span></label>
-          </div>
-          <div className="dialog-actions"><button className="button button-primary">Buat akun</button></div>
+      {accountDialog === "profile" && session && <Modal
+        title="Edit profil"
+        description="Perubahan username, email, dan kata sandi memerlukan verifikasi email."
+        onClose={() => setAccountDialog(null)}
+      >
+        <form onSubmit={(event) => void requestAccountVerification(event)}>
+          <fieldset className="account-form-fields" disabled={Boolean(pendingAccountUpdate) || accountBusy}>
+            <label className="form-field">Username
+              <input
+                className="control"
+                value={accountUsername}
+                onChange={(event) => setAccountUsername(event.target.value)}
+                required
+                minLength={3}
+                maxLength={32}
+                pattern="[A-Za-z0-9._\-]+"
+                autoComplete="username"
+              />
+            </label>
+            <label className="form-field">Email untuk pemulihan
+              <input
+                className="control"
+                type="email"
+                value={accountEmail}
+                onChange={(event) => setAccountEmail(event.target.value)}
+                required
+                maxLength={254}
+                autoComplete="email"
+              />
+            </label>
+            <label className="form-field">Kata sandi baru (opsional)
+              <PasswordInput
+                value={accountNewPassword}
+                onChange={(event) => setAccountNewPassword(event.target.value)}
+                minLength={6}
+                maxLength={256}
+                autoComplete="new-password"
+              />
+            </label>
+            <span className="table-secondary">Kosongkan kata sandi jika tidak ingin mengubahnya. Minimal 6 karakter.</span>
+          </fieldset>
+          {!pendingAccountUpdate && <div className="dialog-actions">
+            <button className="button button-primary" disabled={accountBusy}>
+              {accountBusy ? "Mengirim kode..." : "Kirim kode verifikasi"}
+            </button>
+          </div>}
         </form>
+        {pendingAccountUpdate && <form className="account-verification-form" onSubmit={(event) => void verifyAccountUpdate(event)}>
+          <p className="table-secondary">
+            Kode dikirim ke {pendingAccountUpdate.verificationEmail}.
+            {pendingAccountUpdate.newEmailVerificationRequired && pendingAccountUpdate.newEmailVerification
+              ? ` Kode kedua dikirim ke ${pendingAccountUpdate.newEmailVerification}.`
+              : ""}
+            {pendingAccountUpdate.passwordChangePending ? " Kata sandi baru juga akan disimpan." : ""}
+          </p>
+          <label className="form-field">Kode dari {pendingAccountUpdate.verificationLabel}
+            <input
+              className="control"
+              value={verificationCode}
+              onChange={(event) => setVerificationCode(event.target.value)}
+              required
+              inputMode="numeric"
+              pattern="[0-9]{6}"
+              maxLength={6}
+              autoComplete="one-time-code"
+            />
+          </label>
+          {pendingAccountUpdate.newEmailVerificationRequired && <label className="form-field">Kode dari email baru
+            <input
+              className="control"
+              value={newEmailVerificationCode}
+              onChange={(event) => setNewEmailVerificationCode(event.target.value)}
+              required
+              inputMode="numeric"
+              pattern="[0-9]{6}"
+              maxLength={6}
+              autoComplete="one-time-code"
+            />
+          </label>}
+          <p className="table-secondary">Kode berlaku selama 15 menit. Jika belum diterima, kirim ulang setelah satu menit.</p>
+          <div className="dialog-actions">
+            <button className="button button-secondary" type="button" onClick={() => void resendAccountVerification()} disabled={accountBusy}>
+              Kirim ulang kode
+            </button>
+            <button className="button button-primary" disabled={accountBusy}>
+              {accountBusy ? "Memverifikasi..." : "Verifikasi dan simpan"}
+            </button>
+          </div>
+        </form>}
+        {accountError && <p className="notice" role="alert">{accountError}</p>}
       </Modal>}
       {alert && <div className="alert" role="status">{alert}</div>}
     </div>
