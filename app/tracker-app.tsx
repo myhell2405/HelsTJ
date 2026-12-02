@@ -1200,17 +1200,15 @@ export default function TrackerApp() {
                     <div className="daily-diary">
                       <div className="daily-diary-heading">
                         <h3>Diary</h3>
-                        <label className="daily-diary-field">Bulan
-                          <input
-                            className="control daily-diary-month"
-                            type="month"
-                            aria-label="Pilih bulan diary"
-                            value={diaryMonth}
-                            onChange={(event) => void changeDiaryMonth(event.target.value)}
-                          />
-                        </label>
                       </div>
                       <div className="daily-diary-actions">
+                        <input
+                          className="control daily-diary-month"
+                          type="month"
+                          aria-label="Pilih bulan diary"
+                          value={diaryMonth}
+                          onChange={(event) => void changeDiaryMonth(event.target.value)}
+                        />
                         <div className="daily-diary-range">
                           <label className="daily-diary-field">Dari
                             <input
