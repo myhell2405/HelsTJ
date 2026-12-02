@@ -1199,50 +1199,49 @@ export default function TrackerApp() {
                     </form>}
                     <div className="daily-diary">
                       <div className="daily-diary-heading">
-                        <div>
-                          <h3>Diary</h3>
-                          <span className="daily-note-date">{diaryMonth ? formatDiaryMonth(diaryMonth) : ""}</span>
-                        </div>
-                        <div className="daily-diary-actions">
-                          <label className="daily-diary-field">Bulan
+                        <h3>Diary</h3>
+                        <label className="daily-diary-field">Bulan
+                          <input
+                            className="control daily-diary-month"
+                            type="month"
+                            aria-label="Pilih bulan diary"
+                            value={diaryMonth}
+                            onChange={(event) => void changeDiaryMonth(event.target.value)}
+                          />
+                        </label>
+                      </div>
+                      <div className="daily-diary-actions">
+                        <div className="daily-diary-range">
+                          <label className="daily-diary-field">Dari
                             <input
-                              className="control daily-diary-month"
-                              type="month"
-                              aria-label="Pilih bulan diary"
-                              value={diaryMonth}
-                              onChange={(event) => void changeDiaryMonth(event.target.value)}
+                              className="control daily-diary-date"
+                              type="date"
+                              aria-label="Tanggal awal diary"
+                              value={diaryStartDate}
+                              min={getDiaryMonthRange(diaryMonth).start}
+                              max={getDiaryMonthRange(diaryMonth).end}
+                              onChange={(event) => {
+                                setDiaryStartDate(event.target.value);
+                                setActiveDiaryIndex(null);
+                              }}
                             />
                           </label>
-                          <div className="daily-diary-range">
-                            <label className="daily-diary-field">Dari
-                              <input
-                                className="control daily-diary-date"
-                                type="date"
-                                aria-label="Tanggal awal diary"
-                                value={diaryStartDate}
-                                min={getDiaryMonthRange(diaryMonth).start}
-                                max={getDiaryMonthRange(diaryMonth).end}
-                                onChange={(event) => {
-                                  setDiaryStartDate(event.target.value);
-                                  setActiveDiaryIndex(null);
-                                }}
-                              />
-                            </label>
-                            <label className="daily-diary-field">Sampai
-                              <input
-                                className="control daily-diary-date"
-                                type="date"
-                                aria-label="Tanggal akhir diary"
-                                value={diaryEndDate}
-                                min={getDiaryMonthRange(diaryMonth).start}
-                                max={getDiaryMonthRange(diaryMonth).end}
-                                onChange={(event) => {
-                                  setDiaryEndDate(event.target.value);
-                                  setActiveDiaryIndex(null);
-                                }}
-                              />
-                            </label>
-                          </div>
+                          <label className="daily-diary-field">Sampai
+                            <input
+                              className="control daily-diary-date"
+                              type="date"
+                              aria-label="Tanggal akhir diary"
+                              value={diaryEndDate}
+                              min={getDiaryMonthRange(diaryMonth).start}
+                              max={getDiaryMonthRange(diaryMonth).end}
+                              onChange={(event) => {
+                                setDiaryEndDate(event.target.value);
+                                setActiveDiaryIndex(null);
+                              }}
+                            />
+                          </label>
+                        </div>
+                        <div className="daily-diary-buttons">
                           <button
                             className="button button-secondary"
                             type="button"

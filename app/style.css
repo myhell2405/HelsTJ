@@ -221,7 +221,7 @@ td{color:#c5bdd4}
 .button:disabled,.small-button:disabled{opacity:.5;cursor:not-allowed;transform:none}
 @media(max-width:1000px){.topbar-admin{gap:12px;padding-left:20px;padding-right:20px}.admin-nav-link{gap:5px;padding:0 8px;font-size:11px}.admin-navbar{gap:1px}.brand{gap:8px;font-size:18px}.top-actions{gap:7px}.top-user{font-size:11px}}
 @media(max-width:760px){.topbar-admin{height:auto;min-height:64px;flex-wrap:wrap;justify-content:space-between;gap:8px;padding:9px 16px}.admin-navbar{order:3;flex:1 0 100%;justify-content:flex-start;overflow-x:auto;padding-bottom:2px}.admin-navbar::-webkit-scrollbar{display:none}.admin-nav-link{min-height:36px;flex:0 0 auto;padding:0 10px}.admin-layout{padding-top:20px}.admin-title{gap:10px}}
-.todo-columns{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(280px,.85fr);align-items:start;gap:16px}
+.todo-columns{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(280px,.85fr);align-items:stretch;gap:16px}
 .todo-panel{min-width:0}
 .todo-form{display:grid;grid-template-columns:minmax(180px,1fr) minmax(170px,.8fr) auto;gap:9px;margin-bottom:20px}
 .todo-form .control{min-width:0;width:100%;height:43px}
@@ -246,12 +246,14 @@ td{color:#c5bdd4}
 .daily-diary{margin-top:22px;padding-top:16px;border-top:1px solid #302843}
 .daily-diary-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
 .daily-diary-heading h3{margin:0;color:#e4def0;font-size:13px}
-.daily-diary-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
-.daily-diary-field{display:grid;gap:4px;color:#a49bb7;font-size:10px;font-weight:600}
-.daily-diary-range{display:flex;align-items:flex-end;gap:8px}
-.daily-diary-month{height:36px;padding:0 8px;color:#c5bdd4;color-scheme:dark;font-size:11px}
-.daily-diary-date{width:145px;height:36px;padding:0 7px;color:#c5bdd4;color-scheme:dark;font-size:11px}
-.daily-diary-actions .button{min-height:36px;padding:8px 10px;font-size:11px;white-space:nowrap}
+.daily-diary-heading>.daily-diary-field{flex:0 1 196px}
+.daily-diary-actions{display:grid;gap:12px;width:100%;max-width:520px;margin:16px auto 0}
+.daily-diary-field{display:grid;gap:5px;min-width:0;color:#a49bb7;font-size:10px;font-weight:600}
+.daily-diary-range{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.daily-diary-month{width:100%;max-width:196px;min-width:0;height:44px;padding:0 10px;color:#c5bdd4;color-scheme:dark;font-size:12px}
+.daily-diary-date{width:100%;min-width:0;height:46px;padding:0 9px;color:#c5bdd4;color-scheme:dark;font-size:12px}
+.daily-diary-buttons{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:12px;width:100%;max-width:340px;margin:0 auto}
+.daily-diary-buttons .button{min-height:46px;padding:9px 10px;font-size:12px;white-space:nowrap}
 .daily-note-date{display:block;margin-top:3px;color:#a49bb7;font-size:10px}
 .daily-note-empty{margin:10px 0 0;color:#c5bdd4;font-size:12px;line-height:1.7}
 .daily-note-empty{color:#898199;font-style:italic}
@@ -260,7 +262,7 @@ td{color:#c5bdd4}
 .daily-diary-popup-actions{align-items:center}
 .daily-diary-popup-actions>span{margin-right:auto;color:#a49bb7;font-size:11px}
 @media(max-width:900px){.todo-columns{grid-template-columns:minmax(0,1fr) minmax(250px,.8fr)}}
-@media(max-width:680px){.todo-columns{grid-template-columns:1fr}.daily-note-input{min-height:140px}.daily-diary-heading{flex-direction:column}.daily-diary-actions{width:100%;justify-content:stretch}.daily-diary-actions>*{flex:1}.daily-diary-actions>.daily-diary-field,.daily-diary-actions>.daily-diary-range{flex:1 1 100%}.daily-diary-range{width:100%}.daily-diary-range>.daily-diary-field{flex:1;min-width:0}.daily-diary-date{width:100%;min-width:0}}
+@media(max-width:680px){.todo-columns{grid-template-columns:1fr}.daily-note-input{min-height:140px}.daily-diary-heading{align-items:flex-start}.daily-diary-range{width:100%}.daily-diary-buttons{max-width:360px}}
 .top-profile-icon,.top-logout-button{width:39px;height:39px;display:grid;place-items:center;border:1px solid var(--line);border-radius:12px;background:#fff;color:#37463d}
 .top-profile-icon:hover,.top-logout-button:hover{background:var(--mint)}
 .top-user-name{padding:7px 0;border:0;background:transparent;color:#8a2be2;font-size:13px;font-weight:700;text-shadow:0 0 9px rgba(138,43,226,.45)}
