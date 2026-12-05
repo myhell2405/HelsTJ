@@ -1118,6 +1118,26 @@ async function route(request, env) {
     ).bind(session.id, today, body.note.trim()).run();
     return json({ ok: true, ...(await getDailyNotes(env.DB, session.id)) });
   }
+  if (pathname === '/api/ai-prompt' && request.method === 'GET') {
+    const result = await env.DB.prepare(
+      'SELECT prompt FROM user_ai_prompts WHERE user_id = ?',
+    ).bind(session.id).first();
+    return json({ prompt: result?.prompt || '' });
+  }
+  if (pathname === '/api/ai-prompt' && request.method === 'PUT') {
+    validateOrigin(request);
+    const body = await readJson(request);
+    if (typeof body?.prompt !== 'string' || body.prompt.length > 10000) {
+      throw new HttpError(400, 'Prompt wajib berupa teks maksimal 10.000 karakter.');
+    }
+    const prompt = body.prompt.trim();
+    await env.DB.prepare(
+      `INSERT INTO user_ai_prompts (user_id, prompt, updated_at)
+       VALUES (?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(user_id) DO UPDATE SET prompt = excluded.prompt, updated_at = CURRENT_TIMESTAMP`,
+    ).bind(session.id, prompt).run();
+    return json({ ok: true, prompt });
+  }
   if (pathname === '/api/jobs' && request.method === 'PUT') {
     validateOrigin(request);
     const body = await readJson(request);

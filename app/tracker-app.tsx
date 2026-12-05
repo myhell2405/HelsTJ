@@ -17,6 +17,7 @@ import {
   ListTodo,
   Pencil,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -379,6 +380,10 @@ export default function TrackerApp() {
   const [dailyNoteDraft, setDailyNoteDraft] = useState("");
   const [dailyNoteInitialized, setDailyNoteInitialized] = useState(false);
   const [dailyNoteBusy, setDailyNoteBusy] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiPromptDraft, setAiPromptDraft] = useState("");
+  const [aiPromptOpen, setAiPromptOpen] = useState(false);
+  const [aiPromptBusy, setAiPromptBusy] = useState(false);
   const [diaryMonth, setDiaryMonth] = useState("");
   const [diaryStartDate, setDiaryStartDate] = useState("");
   const [diaryEndDate, setDiaryEndDate] = useState("");
@@ -429,12 +434,14 @@ export default function TrackerApp() {
   }
 
   async function refreshAccountData() {
-    const [todoResult, dailyNoteResult] = await Promise.all([
+    const [todoResult, dailyNoteResult, promptResult] = await Promise.all([
       api<{ todos: Todo[] }>("/api/todos"),
       api<DailyNotesResponse>("/api/daily-notes"),
+      api<{ prompt: string }>("/api/ai-prompt"),
     ]);
     setTodos(todoResult.todos);
     setDailyNotes(dailyNoteResult);
+    setAiPrompt(promptResult.prompt);
     if (!diaryMonth) {
       const currentMonth = dailyNoteResult.todayDate.slice(0, 7);
       const dateRange = getDiaryMonthRange(currentMonth);
@@ -959,6 +966,25 @@ export default function TrackerApp() {
     }
   }
 
+  async function saveAiPrompt(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setAiPromptBusy(true);
+    try {
+      const result = await api<{ prompt: string }>("/api/ai-prompt", {
+        method: "PUT",
+        body: JSON.stringify({ prompt: aiPromptDraft }),
+      });
+      setAiPrompt(result.prompt);
+      setAiPromptDraft(result.prompt);
+      setAiPromptOpen(false);
+      notify(aiPrompt ? "Prompt AI berhasil diperbarui." : "Prompt AI berhasil disimpan.");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Prompt AI gagal disimpan.");
+    } finally {
+      setAiPromptBusy(false);
+    }
+  }
+
   function formatNoteDate(date: string): string {
     return new Date(`${date}T12:00:00`).toLocaleDateString("id-ID", {
       weekday: "long",
@@ -1107,6 +1133,7 @@ export default function TrackerApp() {
                     if (file) void parseImportFile(file);
                   }} />
                   <button className="button button-secondary" disabled={importBusy} onClick={() => fileInput.current?.click()}><Upload size={15} /> {importBusy ? "Memproses..." : "Impor Excel"}</button>
+                  <button className="button button-secondary" onClick={() => { setAiPromptDraft(aiPrompt); setAiPromptOpen(true); }}><Sparkles size={15} /> Promt Ai</button>
                   <button className="button button-secondary" onClick={() => void exportJobs()}><Download size={15} /> Ekspor Excel</button>
                   <button className="button button-primary" onClick={() => setJobModal("new")}><FilePlus2 size={15} /> Tambah lowongan</button>
                 </div></div>
@@ -1365,6 +1392,31 @@ export default function TrackerApp() {
             {importBusy ? "Mengimpor..." : `Konfirmasi impor ${importStats.total} lowongan`}
           </button>
         </div>
+      </Modal>}
+      {aiPromptOpen && <Modal
+        title="Promt Ai"
+        description="Simpan prompt yang sering kamu gunakan. Teks ini hanya tersimpan di akunmu dan bisa diperbarui kapan saja."
+        onClose={() => { if (!aiPromptBusy) setAiPromptOpen(false); }}
+      >
+        <form onSubmit={(event) => void saveAiPrompt(event)}>
+          <label className="form-field">Teks prompt
+            <textarea
+              className="control ai-prompt-input"
+              value={aiPromptDraft}
+              onChange={(event) => setAiPromptDraft(event.target.value)}
+              maxLength={10000}
+              placeholder="Contoh: Bantu saya menyesuaikan CV ini dengan deskripsi lowongan berikut..."
+              autoFocus
+            />
+          </label>
+          <div className="ai-prompt-meta">{aiPromptDraft.length.toLocaleString("id-ID")} / 10.000 karakter</div>
+          <div className="dialog-actions">
+            <button className="button button-secondary" type="button" disabled={aiPromptBusy} onClick={() => setAiPromptOpen(false)}>Batal</button>
+            <button className="button button-primary" type="submit" disabled={aiPromptBusy}>
+              {aiPromptBusy ? "Menyimpan..." : aiPrompt ? "Perbarui prompt" : "Simpan prompt"}
+            </button>
+          </div>
+        </form>
       </Modal>}
       {activeDiaryEntry && activeDiaryIndex !== null && <Modal
         title="Catatan harian"
