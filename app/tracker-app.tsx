@@ -402,6 +402,7 @@ export default function TrackerApp() {
   const [accountBusy, setAccountBusy] = useState(false);
   const [accountError, setAccountError] = useState("");
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
+  const [importDuplicateActions, setImportDuplicateActions] = useState<Record<string, "update" | "keep">>({});
   const [importBusy, setImportBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
@@ -581,6 +582,7 @@ export default function TrackerApp() {
         skippedRows: result.skippedRows ?? 0,
         fileName: file.name,
       });
+      setImportDuplicateActions({});
     } catch (error) {
       notify(error instanceof Error ? error.message : "File gagal dibaca.");
     } finally {
@@ -590,10 +592,11 @@ export default function TrackerApp() {
   }
 
   const importStats = useMemo(() => {
-    if (!importPreview) return { added: 0, updated: 0, total: 0 };
+    if (!importPreview) return { added: 0, updated: 0, retained: 0, total: 0 };
     const seen = new Set<string>();
     let added = 0;
     let updated = 0;
+    let retained = 0;
     const existingKeys = new Set(
       jobs.map((j) => `${normalizeJobName(j.company)}:::${normalizeJobName(j.role)}`)
     );
@@ -605,13 +608,15 @@ export default function TrackerApp() {
       if (seen.has(key)) continue;
       seen.add(key);
       if (existingKeys.has(key)) {
-        updated++;
+        const existing = jobs.find((job) => `${normalizeJobName(job.company)}:::${normalizeJobName(job.role)}` === key);
+        if (existing?.status !== "watchlist" && importDuplicateActions[key] === "update") updated++;
+        else retained++;
       } else {
         added++;
       }
     }
-    return { added, updated, total: seen.size };
-  }, [importPreview, jobs]);
+    return { added, updated, retained, total: seen.size };
+  }, [importPreview, jobs, importDuplicateActions]);
 
   async function applyImport() {
     if (!importPreview) return;
@@ -630,6 +635,7 @@ export default function TrackerApp() {
     let nextId = Math.max(0, ...jobs.map((job) => job.id));
     let updatedCount = 0;
     let addedCount = 0;
+    let retainedCount = 0;
 
     for (const incoming of importPreview.jobs) {
       const company = (incoming.company || "").trim();
@@ -640,6 +646,10 @@ export default function TrackerApp() {
       if (existingIndexByKey.has(key)) {
         const idx = existingIndexByKey.get(key)!;
         const existing = nextJobs[idx];
+        if (existing.status === "watchlist" || importDuplicateActions[key] !== "update") {
+          retainedCount++;
+          continue;
+        }
         const hasExplicitCategory = Boolean(incoming.hasExplicitCategory ?? (incoming.category && incoming.category.trim() !== "Lainnya"));
         const hasExplicitLocation = Boolean(incoming.hasExplicitLocation ?? (incoming.location && incoming.location.trim() !== "Jabodetabek"));
         const hasExplicitStatus = Boolean(incoming.hasExplicitStatus ?? (incoming.status && incoming.status.trim() !== "watchlist"));
@@ -699,11 +709,13 @@ export default function TrackerApp() {
       await saveJobs(nextJobs);
       setImportPreview(null);
       if (updatedCount > 0 && addedCount > 0) {
-        notify(`${addedCount} lowongan baru ditambahkan, ${updatedCount} lowongan duplikat diperbarui.`);
+        notify(`${addedCount} lowongan baru ditambahkan, ${updatedCount} duplikat diperbarui, ${retainedCount} lowongan lama dipertahankan.`);
       } else if (updatedCount > 0) {
-        notify(`${updatedCount} lowongan duplikat berhasil diperbarui dengan data baru.`);
+        notify(`${updatedCount} duplikat diperbarui, ${retainedCount} lowongan lama dipertahankan.`);
+      } else if (addedCount > 0) {
+        notify(`${addedCount} lowongan baru ditambahkan, ${retainedCount} lowongan lama dipertahankan.`);
       } else {
-        notify(`${addedCount} lowongan berhasil diimpor.`);
+        notify(`${retainedCount} lowongan lama dipertahankan; tidak ada lowongan baru yang ditambahkan.`);
       }
     } catch (error) {
       notify(error instanceof Error ? error.message : "Lowongan gagal diimpor.");
@@ -1286,16 +1298,46 @@ export default function TrackerApp() {
       </Modal>}
       {importPreview && <Modal
         title="Pratinjau impor lowongan"
-        description={`File: ${importPreview.fileName}. Data lama tetap dipertahankan; jika ada duplikat (perusahaan dan posisi sama), data baru dari file akan digunakan.`}
-        onClose={() => !importBusy && setImportPreview(null)}
+        description={`File: ${importPreview.fileName}. Tentukan tindakan untuk setiap duplikat posisi dan perusahaan.`}
+        onClose={() => { if (!importBusy) { setImportPreview(null); setImportDuplicateActions({}); } }}
       >
         <div className="import-summary">
           <span>
-            <strong>{importStats.total}</strong> lowongan siap diproses
-            {importStats.updated > 0 ? ` (${importStats.added} baru, ${importStats.updated} pembaruan duplikat)` : ""}
+            <strong>{importStats.total}</strong> lowongan valid
+            {importStats.retained + importStats.updated > 0 ? ` (${importStats.added} baru, ${importStats.updated} diperbarui, ${importStats.retained} dipertahankan)` : ""}
           </span>
           <span>{importPreview.totalRows} baris dibaca · {importPreview.skippedRows} baris dilewati</span>
         </div>
+        {(() => {
+          const seen = new Set<string>();
+          const duplicates = importPreview.jobs.flatMap((incoming) => {
+            const company = (incoming.company || "").trim();
+            const role = (incoming.role || "").trim();
+            if (!company || !role) return [];
+            const key = `${normalizeJobName(company)}:::${normalizeJobName(role)}`;
+            if (seen.has(key)) return [];
+            seen.add(key);
+            const existing = jobs.find((job) => `${normalizeJobName(job.company)}:::${normalizeJobName(job.role)}` === key);
+            return existing ? [{ key, incoming, existing }] : [];
+          });
+          return duplicates.length > 0 && <section className="import-duplicate-list" aria-label="Daftar lowongan duplikat">
+            <h3>Lowongan duplikat ({duplicates.length})</h3>
+            {duplicates.map(({ key, incoming, existing }) => {
+              const locked = existing.status === "watchlist";
+              const action = locked ? "keep" : (importDuplicateActions[key] || "keep");
+              return <div className="import-duplicate-item" key={key}>
+                <div><strong>{existing.role}</strong><span>{existing.company}</span>
+                  <small>Status lama: {STATUS_LABELS[normalizeJobStatus(existing.status)]}</small></div>
+                {locked ? <p className="import-duplicate-locked">Status Pantauan: data lama dipertahankan otomatis.</p> : <fieldset className="import-duplicate-actions">
+                  <legend>Aksi duplikat</legend>
+                  <label><input type="radio" name={`duplicate-${key}`} checked={action === "update"} onChange={() => setImportDuplicateActions((current) => ({ ...current, [key]: "update" }))} /> Perbarui lowongan</label>
+                  <label><input type="radio" name={`duplicate-${key}`} checked={action === "keep"} onChange={() => setImportDuplicateActions((current) => ({ ...current, [key]: "keep" }))} /> Pertahankan lowongan lama</label>
+                </fieldset>}
+                <small className="import-duplicate-incoming">Data dari file: {incoming.role} · {incoming.company}</small>
+              </div>;
+            })}
+          </section>;
+        })()}
         <div className="table-wrap import-preview-table"><table>
           <thead><tr><th>PERUSAHAAN</th><th>POSISI</th><th>LOKASI</th><th>STATUS</th></tr></thead>
           <tbody>{importPreview.jobs.slice(0, 5).map((job, index) => {
@@ -1307,7 +1349,7 @@ export default function TrackerApp() {
               <tr key={`${job.company}-${job.role}-${index}`}>
                 <td className="table-primary">
                   {job.company}
-                  {isDup && <span className="pill verify" style={{ marginLeft: 8, fontSize: 10 }}>Pembaruan</span>}
+                  {isDup && <span className="pill verify" style={{ marginLeft: 8, fontSize: 10 }}>Duplikat</span>}
                 </td>
                 <td>{job.role}</td>
                 <td>{job.location || "Jabodetabek"}</td>
@@ -1318,7 +1360,7 @@ export default function TrackerApp() {
         </table></div>
         {importPreview.jobs.length > 5 && <p className="table-secondary">Menampilkan 5 dari {importPreview.jobs.length} lowongan.</p>}
         <div className="dialog-actions">
-          <button className="button button-secondary" disabled={importBusy} onClick={() => setImportPreview(null)}>Batal</button>
+          <button className="button button-secondary" disabled={importBusy} onClick={() => { setImportPreview(null); setImportDuplicateActions({}); }}>Batal</button>
           <button className="button button-primary" disabled={importBusy} onClick={() => void applyImport()}>
             {importBusy ? "Mengimpor..." : `Konfirmasi impor ${importStats.total} lowongan`}
           </button>
