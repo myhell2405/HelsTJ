@@ -267,17 +267,19 @@ function Modal({
   description,
   onClose,
   children,
+  className,
 }: {
   title: string;
   description?: string;
   onClose: () => void;
   children: React.ReactNode;
+  className?: string;
 }) {
   return (
     <div className="dialog-backdrop" onMouseDown={(event) => {
       if (event.target === event.currentTarget) onClose();
     }}>
-      <section className="dialog" role="dialog" aria-modal="true" aria-label={title}>
+      <section className={`dialog ${className || ""}`} role="dialog" aria-modal="true" aria-label={title}>
         <div className="dialog-heading">
           <div><h2>{title}</h2>{description && <p>{description}</p>}</div>
           <button className="icon-button" onClick={onClose} aria-label="Tutup"><X size={17} /></button>
@@ -1324,6 +1326,7 @@ export default function TrackerApp() {
         <JobDetails job={viewingJob} />
       </Modal>}
       {importPreview && <Modal
+        className="import-dialog"
         title="Pratinjau impor lowongan"
         description={`File: ${importPreview.fileName}. Tentukan tindakan untuk setiap duplikat posisi dan perusahaan.`}
         onClose={() => { if (!importBusy) { setImportPreview(null); setImportDuplicateActions({}); } }}
@@ -1394,6 +1397,7 @@ export default function TrackerApp() {
         </div>
       </Modal>}
       {aiPromptOpen && <Modal
+        className="ai-prompt-dialog"
         title="Promt Ai"
         description="Simpan prompt yang sering kamu gunakan. Teks ini hanya tersimpan di akunmu dan bisa diperbarui kapan saja."
         onClose={() => { if (!aiPromptBusy) setAiPromptOpen(false); }}

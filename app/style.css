@@ -213,6 +213,10 @@ td{color:#c5bdd4}
 .form-field{color:#c4bad7}
 .dialog-backdrop{background:#07050dbb}
 .dialog{border-color:#45365d;background:linear-gradient(150deg,#1a1628,#120f1c);box-shadow:0 30px 90px #030208aa}
+.dialog.import-dialog{width:min(1500px,calc(100vw - 48px))}
+.dialog.ai-prompt-dialog{width:min(1350px,calc(100vw - 48px))}
+.ai-prompt-dialog .ai-prompt-input{min-height:42vh!important}
+@media(max-width:680px){.dialog-backdrop{padding:10px}.dialog.import-dialog,.dialog.ai-prompt-dialog{width:calc(100vw - 20px);padding:18px}.ai-prompt-dialog .ai-prompt-input{min-height:38vh!important}}
 .dialog-heading h2{color:#f3edff}
 .dialog-heading p{color:#a69db7}
 .notice{border-color:#66422f;background:#2c1d23;color:#ffc8ad}
