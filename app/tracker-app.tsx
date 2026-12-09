@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   BriefcaseBusiness,
   Building2,
+  CalendarDays,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -382,6 +383,10 @@ export default function TrackerApp() {
   const [dailyNoteDraft, setDailyNoteDraft] = useState("");
   const [dailyNoteInitialized, setDailyNoteInitialized] = useState(false);
   const [dailyNoteBusy, setDailyNoteBusy] = useState(false);
+  const [yesterdayNoteOpen, setYesterdayNoteOpen] = useState(false);
+  const [yesterdayNote, setYesterdayNote] = useState<DailyNote | null>(null);
+  const [yesterdayNoteLoading, setYesterdayNoteLoading] = useState(false);
+  const [yesterdayNoteError, setYesterdayNoteError] = useState("");
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiPromptDraft, setAiPromptDraft] = useState("");
   const [aiPromptOpen, setAiPromptOpen] = useState(false);
@@ -968,6 +973,35 @@ export default function TrackerApp() {
     }
   }
 
+  async function openYesterdayNote() {
+    setYesterdayNoteOpen(true);
+    setYesterdayNote(null);
+    setYesterdayNoteError("");
+    const yesterdayDate = dailyNotes?.yesterdayDate;
+    if (!yesterdayDate) {
+      setYesterdayNoteError("Tanggal catatan kemarin belum tersedia.");
+      return;
+    }
+
+    const cachedNote = dailyNotes.notes.find((note) => note.note_date === yesterdayDate);
+    if (cachedNote) {
+      setYesterdayNote(cachedNote.note.trim() ? cachedNote : null);
+      return;
+    }
+
+    setYesterdayNoteLoading(true);
+    try {
+      const month = yesterdayDate.slice(0, 7);
+      const result = await api<DailyNotesResponse>(`/api/daily-notes?month=${encodeURIComponent(month)}`);
+      const note = result.notes.find((entry) => entry.note_date === yesterdayDate);
+      setYesterdayNote(note?.note.trim() ? note : null);
+    } catch (error) {
+      setYesterdayNoteError(error instanceof Error ? error.message : "Catatan kemarin gagal dimuat.");
+    } finally {
+      setYesterdayNoteLoading(false);
+    }
+  }
+
   async function saveAiPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAiPromptBusy(true);
@@ -1234,9 +1268,19 @@ export default function TrackerApp() {
                         value={dailyNoteDraft}
                         onChange={(event) => setDailyNoteDraft(event.target.value)}
                       />
-                      <button className="button button-primary" disabled={dailyNoteBusy}>
-                        {dailyNoteBusy ? "Menyimpan..." : todayNote ? "Perbarui catatan" : "Simpan catatan"}
-                      </button>
+                      <div className="daily-note-actions">
+                        <button
+                          className="button button-secondary"
+                          type="button"
+                          onClick={() => void openYesterdayNote()}
+                          disabled={yesterdayNoteLoading}
+                        >
+                          <CalendarDays size={15} /> Catatan kemarin
+                        </button>
+                        <button className="button button-primary" type="submit" disabled={dailyNoteBusy}>
+                          {dailyNoteBusy ? "Menyimpan..." : todayNote ? "Perbarui catatan" : "Simpan catatan"}
+                        </button>
+                      </div>
                     </form>}
                     <div className="daily-diary">
                       <div className="daily-diary-heading">
@@ -1449,6 +1493,19 @@ export default function TrackerApp() {
             </button>
           </>}
         </div>
+      </Modal>}
+      {yesterdayNoteOpen && <Modal
+        title="Catatan kemarin"
+        description={dailyNotes ? formatNoteDate(dailyNotes.yesterdayDate) : undefined}
+        onClose={() => setYesterdayNoteOpen(false)}
+      >
+        {yesterdayNoteLoading
+          ? <p className="daily-diary-popup-text">Memuat catatan...</p>
+          : yesterdayNoteError
+            ? <p className="notice" role="alert">{yesterdayNoteError}</p>
+            : yesterdayNote
+              ? <p className="daily-diary-popup-text">{yesterdayNote.note}</p>
+              : <p className="daily-note-empty">Belum ada catatan untuk kemarin.</p>}
       </Modal>}
       {accountDialog === "profile" && session && <Modal
         title="Edit profil"

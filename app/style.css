@@ -260,6 +260,7 @@ td{color:#c5bdd4}
 .daily-note-form{display:grid;gap:10px}
 .daily-note-today{color:#e4def0;font-size:12px;font-weight:700}
 .daily-note-input{width:100%;min-height:180px;padding:12px;resize:vertical;line-height:1.6}
+.daily-note-actions{display:flex;flex-wrap:wrap;gap:10px}
 .daily-note-form .button{justify-self:start}
 .daily-diary{margin-top:22px;padding-top:16px;border-top:1px solid #302843}
 .daily-diary-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
