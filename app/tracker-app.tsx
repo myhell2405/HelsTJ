@@ -48,7 +48,7 @@ type Job = {
   updated: string;
 };
 
-type Todo = { id: number; parent_id: number | null; title: string; completed: number };
+type Todo = { id: number; parent_id: number | null; title: string; completed: number; created_at?: string };
 type DailyNote = { note_date: string; note: string; updated_at: string };
 type DailyNotesResponse = { todayDate: string; yesterdayDate: string; notes: DailyNote[] };
 type Session = { username: string; email: string | null } | null;
@@ -773,6 +773,18 @@ export default function TrackerApp() {
     }
   }
 
+  async function clearJobs() {
+    if (!window.confirm("Kosongkan seluruh daftar lowongan? Tindakan ini tidak dapat dibatalkan.")) return;
+    try {
+      await saveJobs([]);
+      setSelectedCompany("");
+      setJobCompanyFilter("all");
+      notify("Seluruh lowongan berhasil dikosongkan.");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Daftar lowongan gagal dikosongkan.");
+    }
+  }
+
   async function updateStatus(job: Job, status: string) {
     try {
       await saveJobs(jobs.map((item) => item.id === job.id ? { ...item, status } : item));
@@ -836,6 +848,30 @@ export default function TrackerApp() {
     }
   }
 
+  async function clearTodos() {
+    if (!window.confirm("Kosongkan seluruh to do list? Tindakan ini tidak dapat dibatalkan.")) return;
+    try {
+      await api("/api/todos", { method: "DELETE" });
+      setTodoParentId("");
+      setTodoPage(0);
+      await refreshAccountData();
+      notify("To do list berhasil dikosongkan.");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "To do list gagal dikosongkan.");
+    }
+  }
+
+  const compareTodos = (a: Todo, b: Todo) => {
+    const completedDiff = Number(Boolean(a.completed)) - Number(Boolean(b.completed));
+    if (completedDiff !== 0) return completedDiff;
+    const timeA = a.created_at ? Date.parse(a.created_at.replace(" ", "T") + (a.created_at.endsWith("Z") ? "" : "Z")) : 0;
+    const timeB = b.created_at ? Date.parse(b.created_at.replace(" ", "T") + (b.created_at.endsWith("Z") ? "" : "Z")) : 0;
+    if (!Number.isNaN(timeA) && !Number.isNaN(timeB) && timeA !== timeB) {
+      return timeB - timeA;
+    }
+    return b.id - a.id;
+  };
+
   const todoChildren = useMemo(() => {
     const children = new Map<number, Todo[]>();
     for (const todo of todos) {
@@ -843,7 +879,7 @@ export default function TrackerApp() {
       children.set(parentId, [...(children.get(parentId) ?? []), todo]);
     }
     for (const childrenForParent of children.values()) {
-      childrenForParent.sort((a, b) => Number(Boolean(a.completed)) - Number(Boolean(b.completed)) || a.id - b.id);
+      childrenForParent.sort(compareTodos);
     }
     return children;
   }, [todos]);
@@ -860,9 +896,7 @@ export default function TrackerApp() {
       }
     }
     collect(0, 0);
-    return entries.sort(
-      (a, b) => Number(Boolean(a.todo.completed)) - Number(Boolean(b.todo.completed)) || a.todo.id - b.todo.id,
-    );
+    return entries.sort((a, b) => compareTodos(a.todo, b.todo));
   }, [todoChildren]);
   const todoPageCount = Math.max(1, Math.ceil(todoEntries.length / 10));
   const currentTodoPage = Math.min(todoPage, todoPageCount - 1);
@@ -1171,6 +1205,7 @@ export default function TrackerApp() {
                   <button className="button button-secondary" disabled={importBusy} onClick={() => fileInput.current?.click()}><Upload size={15} /> {importBusy ? "Memproses..." : "Impor Excel"}</button>
                   <button className="button button-secondary" onClick={() => { setAiPromptDraft(aiPrompt); setAiPromptOpen(true); }}><Sparkles size={15} /> Promt Ai</button>
                   <button className="button button-secondary" onClick={() => void exportJobs()}><Download size={15} /> Ekspor Excel</button>
+                  <button className="button button-danger" disabled={jobs.length === 0} onClick={() => void clearJobs()}><Trash2 size={15} /> Kosongkan lowongan</button>
                   <button className="button button-primary" onClick={() => setJobModal("new")}><FilePlus2 size={15} /> Tambah lowongan</button>
                 </div></div>
               <div className="panel">
@@ -1201,7 +1236,10 @@ export default function TrackerApp() {
               </div>
                 <div className="todo-columns">
                   <div className="panel todo-panel">
-                    <div className="panel-heading"><div><h2>Daftar tugas</h2><p>Tugas dan subtugas tersimpan di akun pribadimu.</p></div></div>
+                    <div className="panel-heading">
+                      <div><h2>Daftar tugas</h2><p>Tugas dan subtugas tersimpan di akun pribadimu.</p></div>
+                      <button className="button button-danger" disabled={todos.length === 0} onClick={() => void clearTodos()}><Trash2 size={14} /> Kosongkan to do</button>
+                    </div>
                     <form className="todo-form" onSubmit={(event) => void addTodo(event)}>
                       <input
                         className="control"
@@ -1229,7 +1267,18 @@ export default function TrackerApp() {
                     </form>
                     <div className="todo-list">
                       {todoEntries.length
-                        ? pageTodos.map(({ todo, depth }, index) => renderTodo(todo, currentTodoPage * 10 + index + 1, depth))
+                        ? pageTodos.map(({ todo, depth }, index) => {
+                            const showCompletedHeading = Boolean(todo.completed)
+                              && (index === 0 || !pageTodos[index - 1].todo.completed);
+                            return (
+                              <div key={todo.id} className={showCompletedHeading ? "todo-completed-group" : undefined}>
+                                {showCompletedHeading && (
+                                  <div className="todo-completed-heading">Selesai ({completedTodoCount})</div>
+                                )}
+                                {renderTodo(todo, currentTodoPage * 10 + index + 1, depth)}
+                              </div>
+                            );
+                          })
                         : <div className="empty-state">Belum ada tugas. Tambahkan tugas pertamamu di atas.</div>}
                     </div>
                     {todoPageCount > 1 && <div className="todo-pagination" aria-label="Navigasi halaman tugas">

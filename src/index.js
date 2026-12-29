@@ -1050,6 +1050,11 @@ async function route(request, env) {
       todo: { id: result.meta.last_row_id, parent_id: parentId, title, completed: 0 },
     }, 201);
   }
+  if (pathname === '/api/todos' && request.method === 'DELETE') {
+    validateOrigin(request);
+    await env.DB.prepare('DELETE FROM user_todos WHERE user_id = ?').bind(session.id).run();
+    return json({ ok: true });
+  }
   const todoMatch = pathname.match(/^\/api\/todos\/(\d+)$/);
   if (todoMatch && request.method === 'PATCH') {
     validateOrigin(request);
